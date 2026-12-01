@@ -222,7 +222,17 @@ def rebuild():
     out_dex = os.path.join(WORK, "classes.dex")
     if os.path.exists(out_dex):
         os.remove(out_dex)
-    run(["java", "-jar", SMALI, "a", SMALI_DIR, "-o", out_dex])
+    print("+ smali a", SMALI_DIR)
+    r = subprocess.run(["java", "-jar", SMALI, "a", SMALI_DIR, "-o", out_dex],
+                       capture_output=True, text=True)
+    if r.stdout.strip():
+        print("--- smali stdout ---")
+        print(r.stdout[-6000:])
+    if r.stderr.strip():
+        print("--- smali stderr ---")
+        print(r.stderr[-6000:])
+    if r.returncode != 0 or not os.path.exists(out_dex):
+        raise SystemExit("smali 回编译失败 (rc=%d)" % r.returncode)
     print("dex 已回编译:", os.path.getsize(out_dex), "B")
 
     # 原 jar 原样复制，只换 classes.dex；so 与 md5 一字不动
