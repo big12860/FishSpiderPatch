@@ -257,7 +257,7 @@ def inject_proxy():
     block = [
         "",
         ".method public proxy(Ljava/util/Map;)[Ljava/lang/Object;",
-        "    .locals 2",
+        "    .registers 4",
         "    .annotation system Ldalvik/annotation/Signature;",
         "        value = {",
         '            "(",',
