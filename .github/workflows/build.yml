@@ -20,9 +20,10 @@ jobs:
       - name: Fetch smali / baksmali
         run: |
           set -e
-          curl -sSL -o baksmali.jar https://github.com/baksmali/smali/releases/download/v3.0.5/baksmali-3.0.5-fat.jar
-          curl -sSL -o smali.jar    https://github.com/baksmali/smali/releases/download/v3.0.5/smali-3.0.5-fat.jar
+          curl -sSL -o baksmali.jar https://github.com/baksmali/smali/releases/download/3.0.10/baksmali-3.0.10-fat.jar
+          curl -sSL -o smali.jar    https://github.com/baksmali/smali/releases/download/3.0.10/smali-3.0.10-fat.jar
           ls -l baksmali.jar smali.jar
+          python3 -c "import zipfile; zipfile.ZipFile('baksmali.jar'); zipfile.ZipFile('smali.jar'); print('jars OK')"
 
       - name: Check bundled jars
         run: |
