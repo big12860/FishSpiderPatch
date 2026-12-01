@@ -1,0 +1,80 @@
+name: Build fish 115 patch
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Fetch smali / baksmali
+        run: |
+          set -e
+          curl -sSL -o baksmali.jar https://github.com/baksmali/smali/releases/download/v3.0.5/baksmali-3.0.5-fat.jar
+          curl -sSL -o smali.jar    https://github.com/baksmali/smali/releases/download/v3.0.5/smali-3.0.5-fat.jar
+          ls -l baksmali.jar smali.jar
+
+      - name: Fetch android.jar (for javac)
+        run: |
+          set -e
+          curl -sSL -o android.jar https://github.com/Sable/android-platforms/raw/master/android-30/android.jar
+          ls -l android.jar
+
+      - name: Fetch catvod api jar
+        run: |
+          set -e
+          curl -sSL -o catvod-api.jar https://github.com/FongMi/CatVodTVSpider/raw/main/jar/catvod-api.jar || \
+          curl -sSL -o catvod-api.jar https://raw.githubusercontent.com/big12860/CatVodSpider/main/jar/catvod-api.jar
+          ls -l catvod-api.jar
+
+      - name: Compile patch classes
+        run: |
+          set -e
+          mkdir -p build/classes
+          javac -encoding UTF-8 -source 8 -target 8 \
+            -bootclasspath android.jar \
+            -cp catvod-api.jar \
+            -d build/classes \
+            src/FishPushPatch.java src/P115.java
+          echo "javac OK"
+
+      - name: Dex the classes
+        run: |
+          set -e
+          curl -sSL -o d8.jar https://dl.google.com/android/repository/r8-8.3.37.jar
+          mkdir -p build/dex
+          java -cp d8.jar com.android.tools.r8.D8 \
+            --min-api 21 --output build/dex \
+            $(find build/classes -name '*.class')
+          ls -l build/dex
+
+      - name: Smali the patch dex
+        run: |
+          set -e
+          mkdir -p smali_src
+          java -jar baksmali.jar d build/dex/classes.dex -o build/patch_smali
+          cp -r build/patch_smali/com smali_src/
+          find smali_src -name '*.smali' | head
+
+      - name: Run injector
+        run: |
+          set -e
+          export BAKSMALI_JAR=$PWD/baksmali.jar
+          export SMALI_JAR=$PWD/smali.jar
+          python3 build_patch.py
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fish_spider_patched
+          path: fish_spider_patched.jar
