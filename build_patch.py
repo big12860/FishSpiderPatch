@@ -33,7 +33,12 @@ SMALI = os.environ.get("SMALI_JAR", "smali.jar")
 TARGET_CLASS = "com/github/catvod/spider/Push.smali"
 HOST_METHOD = "$host$6c1ebb3cb60973b4"
 PATCH_CLASS = "Lcom/github/catvod/spider/FishPushPatch;"
-PATCH_SMALI_SRC = os.path.join(ROOT, "smali_src", "FishPushPatch.smali")
+PATCH_SMALI_SRC = os.path.join(ROOT, "smali_src", "com", "github", "catvod", "spider", "FishPushPatch.smali")
+# 兼容旧布局：smali_src/FishPushPatch.smali
+if not os.path.isfile(PATCH_SMALI_SRC):
+    _alt = os.path.join(ROOT, "smali_src", "FishPushPatch.smali")
+    if os.path.isfile(_alt):
+        PATCH_SMALI_SRC = _alt
 
 
 def run(cmd, **kw):
@@ -64,11 +69,29 @@ def baksmali():
 
 
 def inject_patch_class():
-    dst = os.path.join(SMALI_DIR, "com/github/catvod/spider/FishPushPatch.smali")
-    if not os.path.isfile(PATCH_SMALI_SRC):
-        raise SystemExit("缺补丁 smali: %s" % PATCH_SMALI_SRC)
-    shutil.copy2(PATCH_SMALI_SRC, dst)
-    print("补丁类已注入")
+    """把补丁相关的全部 smali 复制进反编译树。
+
+    FishPushPatch 依赖 P115 / JunkFilter（fish jar 里没有这两个类），
+    因此三个类的 smali 必须一起注入，否则回编译时报 unresolved。
+    """
+    src_dir = os.path.dirname(PATCH_SMALI_SRC)
+    if not os.path.isdir(src_dir):
+        raise SystemExit("缺补丁 smali 目录: %s" % src_dir)
+
+    dst_dir = os.path.join(SMALI_DIR, "com/github/catvod/spider")
+    if not os.path.isdir(dst_dir):
+        os.makedirs(dst_dir, exist_ok=True)
+
+    n = 0
+    for fn in os.listdir(src_dir):
+        if not fn.endswith(".smali"):
+            continue
+        shutil.copy2(os.path.join(src_dir, fn), os.path.join(dst_dir, fn))
+        n += 1
+        print("  注入", fn)
+    if n == 0:
+        raise SystemExit("补丁 smali 目录为空: %s" % src_dir)
+    print("补丁类已注入，共 %d 个" % n)
 
 
 def inject_call():
