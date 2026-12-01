@@ -24,6 +24,13 @@ jobs:
           curl -sSL -o smali.jar    https://github.com/baksmali/smali/releases/download/v3.0.5/smali-3.0.5-fat.jar
           ls -l baksmali.jar smali.jar
 
+      - name: Check bundled jars
+        run: |
+          set -e
+          ls -l catvod-api.jar fish_spider.jar
+          python3 -c "import zipfile; print('catvod entries:', len(zipfile.ZipFile('catvod-api.jar').namelist()))"
+          python3 -c "import zipfile; print('fish entries:', len(zipfile.ZipFile('fish_spider.jar').namelist()))"
+
       - name: Fetch android.jar (for javac)
         run: |
           set -e
@@ -36,6 +43,7 @@ jobs:
           mkdir -p build/classes
           javac -encoding UTF-8 -source 8 -target 8 \
             -bootclasspath android.jar \
+            -cp catvod-api.jar \
             -d build/classes \
             src/FishPushPatch.java src/P115.java src/JunkFilter.java
           echo "javac OK"
@@ -44,7 +52,7 @@ jobs:
       - name: Dex the classes
         run: |
           set -e
-          curl -sSL -o d8.jar https://dl.google.com/android/repository/r8-8.3.37.jar
+          curl -sSL -o d8.jar https://maven.google.com/com/android/tools/r8/8.3.37/r8-8.3.37.jar
           mkdir -p build/dex
           java -cp d8.jar com.android.tools.r8.D8 \
             --min-api 21 --output build/dex \
