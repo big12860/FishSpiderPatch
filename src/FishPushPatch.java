@@ -39,14 +39,16 @@ public final class FishPushPatch {
             List<String[]> vids = P115.listVideosReadOnly(magnetOrHash);
             if (vids == null || vids.isEmpty()) return null;
 
-            // 构造 fish 认的结构：files 数组，每项带 name/pickcode/size
+            // 构造 fish 认的结构：files 数组，每项 {n=文件名, fid=真 file_id}
+            // fish 的 j1() 用 fid 拼集 id，playerContent 再用 g0(fid) 取直链。
             org.json.JSONArray files = new org.json.JSONArray();
             for (String[] v : vids) {
                 if (v == null || v.length < 2) continue;
+                String vid = (v.length > 2 && v[2] != null && !v[2].isEmpty()) ? v[2] : v[1];
                 org.json.JSONObject f = new org.json.JSONObject();
                 f.put("n", v[0]);        // 文件名
-                f.put("pc", v[1]);       // pickcode
-                f.put("fid", v[1]);
+                f.put("fid", vid);       // 真 file_id（filterJunk 第 3 位）
+                f.put("pc", v[1]);       // pickcode（兜底用）
                 f.put("s", 0);
                 files.put(f);
             }

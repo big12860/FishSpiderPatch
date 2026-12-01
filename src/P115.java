@@ -376,7 +376,9 @@ public final class P115 {
                 }
                 if (pc.isEmpty() || !isVideo(nm)) continue;
                 String sha = it.optString("sha", it.optString("sha1", ""));
-                out.add(new String[]{prefix + nm, pc, sha});
+                // 第四位是真 file_id：fish 的 g0(fid) 取直链用它，pickcode 只作兜底
+                String vid = subFid.isEmpty() ? pc : subFid;
+                out.add(new String[]{prefix + nm, pc, sha, vid});
             }
         } catch (Exception ignore) {
         }
@@ -519,7 +521,12 @@ public final class P115 {
         List<String[]> kept = JunkFilter.filter(vids); // 外置 sha1 指纹过滤(内容指纹, 与文件名/路径无关)
         List<String[]> out = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
-        for (String[] v : kept) if (seen.add(v[1])) out.add(new String[]{v[0], v[1]}); // 剥回 [name, pickcode], name 保留子目录路径
+        // 保留第四位 fid（fish 的 g0 取直链要用），没有则退 pickcode
+        for (String[] v : kept) {
+            if (!seen.add(v[1])) continue;
+            String vid = (v.length > 3 && v[3] != null && !v[3].isEmpty()) ? v[3] : v[1];
+            out.add(new String[]{v[0], v[1], vid});
+        }
         return out;
     }
 
