@@ -75,6 +75,19 @@ jobs:
           export SMALI_JAR=$PWD/smali.jar
           python3 build_patch.py
 
+      - name: Verify injected call
+        run: |
+          set -e
+          mkdir -p verify
+          java -jar baksmali.jar d fish_spider_patched.jar -o verify || \
+          java -jar baksmali.jar d <(unzip -p fish_spider_patched.jar classes.dex) -o verify
+          echo "--- Push.smali 中的补丁调用 ---"
+          grep -n 'FishPushPatch' verify/com/github/catvod/spider/Push.smali
+          echo "--- 确认 so/md5 未变 ---"
+          unzip -p fish_spider_patched.jar assets/FishGuard.md5
+          echo "--- 确认补丁类存在 ---"
+          ls verify/com/github/catvod/spider/FishPushPatch.smali
+
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
