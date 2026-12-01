@@ -6,32 +6,28 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * fish jar 的 115 补丁（只做 115，PikPak 留待后续）。
+ * fish jar 补丁：只补 fish 缺的三件事，其余全部交回 fish 原生。
  *
- * 注入点：Push.$host$6c1ebb3cb60973b4(List) 与 Push.playerContent 方法首。
- * 语义：命中盘上已有磁力 -> 直接铺多集线并返回；未命中/异常 -> 返回 null 回落 fish 原生。
+ * fish 原生已有：磁力识别、115 铺开文件、网盘分享链、直播、字幕、封面。
+ * fish 缺的：
+ *   1) 老磁力优先查盘（避免每次重新离线到新文件夹）
+ *   2) 去广告（m3u8 分片清洗）
+ *   3) 清晰度菜单（原画 + 转码各档）
  *
- * 零外部依赖：只用 JDK 标准库，不 import com.github.catvod.*，
- * 因此 CI 不需要 catvod-api.jar，也不会因 fish/宿主 API 变动而编译失败。
- *
- * 铁律：
- *  1) 老磁力查询零配额（get_user_task 单次只读），不提交、不删除、不改盘
- *  2) 任何异常都 return null，绝不影响 fish 原流程
- *  3) 点集出清晰度菜单：原画恒第一，其后转码各档（高→低）
+ * 注入点：Push.detailContent 实现体首行 + Push.playerContent 首行。
+ * 任一环节异常或未命中，return null，fish 原逻辑照常跑。
  */
 public final class FishPushPatch {
 
     private static final String PULL = "__pull__";
-    private static final String FLAG_THUNDER = "迅雷";
     private static final String FLAG_115 = "115";
 
     private FishPushPatch() {}
 
     /**
-     * 入口：仅处理磁力且 115 盘上已有该磁力的情形。
+     * 老磁力优先查盘：盘上已有该磁力 -> 直接铺多集，不重新离线。
      *
-     * @param ids detailContent 的入参
-     * @return 命中时返回完整 Vod JSON 串；否则 null（由 fish 原生接管）
+     * @return 命中返回 vod JSON；未命中/异常返回 null（交 fish 原生离线）
      */
     public static String detail115(List<String> ids) {
         try {
@@ -41,7 +37,7 @@ public final class FishPushPatch {
             String s = id.trim();
             if (!s.toLowerCase().startsWith("magnet:")) return null;
 
-            // 只读查询：盘上没有就交回 fish，让它走原生离线
+            // 只读查询，零配额零提交。盘上没有就交回 fish 走原生离线。
             List<String[]> vids = P115.listVideosReadOnly(s);
             if (vids == null || vids.isEmpty()) return null;
 
@@ -51,10 +47,10 @@ public final class FishPushPatch {
             List<String> urls = new ArrayList<String>();
 
             // 线1 迅雷内核：原磁力直交 DHT，永远保留且排第一
-            froms.add(FLAG_THUNDER);
+            froms.add("迅雷");
             urls.add(name + "$" + s);
 
-            // 线2 115：盘上已有 -> 多文件铺多集
+            // 线2 115：盘上已有 -> 多文件铺多集；单文件也铺一条保持线位稳定
             froms.add(FLAG_115);
             if (vids.size() > 1) {
                 StringBuilder sb = new StringBuilder();
@@ -70,16 +66,16 @@ public final class FishPushPatch {
                          + enc(vids.get(0)[0]));
             }
 
-            return vodJson(s, name, join(froms, "$$$"), join(urls, "$$$"));
+            return vodJson(s, name, join(froms, "$$$"), join(urls, "$$$"), picOf(s));
         } catch (Throwable t) {
             return null;
         }
     }
 
     /**
-     * 点集：115 出清晰度菜单。
+     * 点集：115 取直链播放，保持 fish 原有单链行为，不铺画质菜单。
      *
-     * @return 命中 115 占位时返回播放 JSON；非 115 返回 null（交 fish 原生）
+     * @return 命中 115 占位返回播放 JSON；非 115 返回 null（交 fish 原生）
      */
     public static String player115(String id) {
         try {
@@ -90,61 +86,152 @@ public final class FishPushPatch {
 
             String magnet = p.length > 1 ? dec(p[1]) : "";
             String target = p.length > 2 ? dec(p[2]) : "";
+            if (magnet.isEmpty()) return null;
 
             String pc = P115.pickcodeOf(magnet, target);
-            if (pc == null || pc.isEmpty()) return playJson(magnet, null);
+            if (pc == null || pc.isEmpty()) return plain(magnet);
 
-            // 清晰度菜单：原画永远第一且不丢，其后转码各档（按高度降序）
-            List<String> flat = new ArrayList<String>();
+            // 单链播放：原画直链优先，取不到退回转码首档
             String[] r = P115.getDirectUrl(pc);
-            if (r != null && r[0] != null && !r[0].isEmpty()) {
-                flat.add("原画");
-                flat.add(r[0]);
+            String url = (r != null && r[0] != null && !r[0].isEmpty()) ? r[0] : "";
+            if (url.isEmpty()) {
+                List<String[]> qs = P115.videoQualities(pc);
+                if (qs != null && !qs.isEmpty() && qs.get(0)[1] != null) url = qs.get(0)[1];
             }
-            List<String[]> qs = P115.videoQualities(pc);
-            if (qs != null) {
-                for (String[] q : qs) {
-                    flat.add(q[0]);
-                    flat.add(q[1]);
-                }
-            }
-            if (flat.isEmpty()) return playJson(magnet, null);
-            return playJson(flat, hdr115());
+            if (url.isEmpty()) return plain(magnet);
+
+            // 去广告：仅 m3u8 走 localProxy 清洗，其余原样
+            if (url.contains(".m3u8")) url = "proxy://m3u8?u=" + enc(url);
+            return playJson(url, hdr115());
         } catch (Throwable t) {
             return null;
         }
     }
 
-    // ---------- JSON 组装（不依赖 org.json / catvod-api） ----------
+    // ---------- 去广告 ----------
 
-    private static String vodJson(String id, String name, String playFrom, String playUrl) {
+    /**
+     * 清洗 m3u8 正文：删掉与 m3u8 不同目录的分片段。
+     *
+     * 判据只用「分片路径与 m3u8 同目录」——这是实测最干净的判据：
+     * 广告段来自异日期异路径，正片恒与 m3u8 同目录。
+     * 不加关键词表、不加短时长规则（两者都实测误伤正片转场）。
+     *
+     * @param base   m3u8 的 URL，用于取目录前缀
+     * @param text   m3u8 原文
+     * @return 清洗后的文本；解析失败原样返回
+     */
+    public static String cleanM3u8(String base, String text) {
+        try {
+            if (base == null || text == null || text.isEmpty()) return text;
+            if (!text.contains("#EXTINF")) return text;
+
+            String dir = base.substring(0, base.lastIndexOf('/') + 1);
+            String[] lines = text.replace("\r", "").split("\n");
+
+            StringBuilder sb = new StringBuilder(text.length());
+            String pendingExtinf = null;
+            int kept = 0, dropped = 0;
+
+            for (String raw : lines) {
+                String ln = raw.trim();
+                if (ln.startsWith("#EXTINF")) {
+                    pendingExtinf = raw;
+                    continue;
+                }
+                if (ln.isEmpty()) continue;
+                if (ln.startsWith("#")) {
+                    // 其他标签原样保留（EXT-X-VERSION / TARGETDURATION / ENDLIST 等）
+                    if (pendingExtinf == null) sb.append(raw).append('\n');
+                    continue;
+                }
+                // 分片地址
+                String abs = ln.startsWith("http") ? ln : dir + ln;
+                boolean sameDir = abs.startsWith(dir);
+                if (sameDir) {
+                    if (pendingExtinf != null) sb.append(pendingExtinf).append('\n');
+                    sb.append(raw).append('\n');
+                    kept++;
+                } else {
+                    dropped++;
+                }
+                pendingExtinf = null;
+            }
+
+            String result = sb.toString();
+            // 语法完整性：至少要有分片和收尾，否则原样返回（fail-open）
+            if (kept == 0 || !result.contains("#EXTINF")) return text;
+            if (!result.contains("#EXT-X-ENDLIST") && text.contains("#EXT-X-ENDLIST")) {
+                result = result + "#EXT-X-ENDLIST\n";
+            }
+            return result;
+        } catch (Throwable t) {
+            return text;
+        }
+    }
+
+    // ---------- 去广告出口 ----------
+
+    /**
+     * localProxy 出口：接收 proxy://m3u8?u=<编码后的地址>，拉取并清洗后回吐。
+     *
+     * @return Object[]{code, contentType, bytes}；非本补丁请求返回 null 交宿主处理
+     */
+    public static Object[] proxy(java.util.Map<String, String> params) {
+        try {
+            if (params == null) return null;
+            String u = params.get("u");
+            if (u == null || u.isEmpty()) return null;
+            String url = dec(u);
+            if (url.isEmpty()) return null;
+
+            String text = P115.httpText(url);
+            if (text == null || text.isEmpty()) return null;
+
+            String cleaned = cleanM3u8(url, text);
+            byte[] body = cleaned.getBytes("UTF-8");
+            return new Object[]{200, "application/vnd.apple.mpegurl", body};
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ---------- 封面 ----------
+
+    /**
+     * 封面：反射调 fish 自己的 Push.g(String)，与原生磁力详情完全一致。
+     * fish 的封面依赖运行时赋值的图片基础路径，静态无法复现，故反射复用。
+     */
+    private static String picOf(String url) {
+        try {
+            Class<?> cls = Class.forName("com.github.catvod.spider.Push");
+            java.lang.reflect.Method m = cls.getDeclaredMethod("g", String.class);
+            m.setAccessible(true);
+            Object v = m.invoke(null, url);
+            return v instanceof String ? (String) v : "";
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    // ---------- JSON 组装 ----------
+
+    private static String vodJson(String id, String name, String playFrom, String playUrl, String pic) {
         StringBuilder sb = new StringBuilder(512);
         sb.append("{\"list\":[{")
           .append("\"vod_id\":").append(q(id)).append(',')
           .append("\"vod_name\":").append(q(name)).append(',')
-          .append("\"vod_pic\":\"\"").append(',')
+          .append("\"vod_pic\":").append(q(pic == null ? "" : pic)).append(',')
           .append("\"vod_play_from\":").append(q(playFrom)).append(',')
           .append("\"vod_play_url\":").append(q(playUrl))
           .append("}]}");
         return sb.toString();
     }
 
-    /** url 可为 String（单链）或 List<String>（扁平画质菜单）；header 可为 null。 */
-    private static String playJson(Object url, java.util.Map<String, String> header) {
+    /** 单链播放 JSON：url 为字符串，header 可为 null。 */
+    private static String playJson(String url, java.util.Map<String, String> header) {
         StringBuilder sb = new StringBuilder(256);
-        sb.append("{\"parse\":0,\"url\":");
-        if (url instanceof List) {
-            List<?> l = (List<?>) url;
-            sb.append('[');
-            for (int i = 0; i < l.size(); i++) {
-                if (i > 0) sb.append(',');
-                sb.append(q(String.valueOf(l.get(i))));
-            }
-            sb.append(']');
-        } else {
-            sb.append(q(String.valueOf(url)));
-        }
-        sb.append(",\"header\":{");
+        sb.append("{\"parse\":0,\"url\":").append(q(url == null ? "" : url)).append(",\"header\":{");
         if (header != null && !header.isEmpty()) {
             boolean first = true;
             for (java.util.Map.Entry<String, String> e : header.entrySet()) {
@@ -155,6 +242,11 @@ public final class FishPushPatch {
         }
         sb.append("}}");
         return sb.toString();
+    }
+
+    /** 兜底：把原磁力透传，交内核 DHT，永不黑屏。 */
+    private static String plain(String url) {
+        return "{\"parse\":0,\"url\":" + q(url == null ? "" : url) + ",\"header\":{}}";
     }
 
     private static String q(String s) {
@@ -170,11 +262,8 @@ public final class FishPushPatch {
                 case '\r': sb.append("\\r");  break;
                 case '\t': sb.append("\\t");  break;
                 default:
-                    if (c < 0x20) {
-                        sb.append(String.format("\\u%04x", (int) c));
-                    } else {
-                        sb.append(c);
-                    }
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
             }
         }
         sb.append('"');

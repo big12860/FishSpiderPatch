@@ -25,18 +25,25 @@ jobs:
           ls -l baksmali.jar smali.jar
           python3 -c "import zipfile; zipfile.ZipFile('baksmali.jar'); zipfile.ZipFile('smali.jar'); print('jars OK')"
 
-      - name: Check bundled jars
-        run: |
-          set -e
-          ls -l catvod-api.jar fish_spider.jar
-          python3 -c "import zipfile; print('catvod entries:', len(zipfile.ZipFile('catvod-api.jar').namelist()))"
-          python3 -c "import zipfile; print('fish entries:', len(zipfile.ZipFile('fish_spider.jar').namelist()))"
-
       - name: Fetch android.jar (for javac)
         run: |
           set -e
           curl -sSL -o android.jar https://github.com/Sable/android-platforms/raw/master/android-30/android.jar
           ls -l android.jar
+
+      - name: Check bundled jars
+        run: |
+          set -e
+          ls -l catvod-api.jar fish_spider.jar
+          python3 - <<'PY'
+          import hashlib, zipfile
+          d = open('fish_spider.jar', 'rb').read()
+          print('fish_spider.jar:', len(d), 'B  md5=', hashlib.md5(d).hexdigest())
+          z = zipfile.ZipFile('fish_spider.jar')
+          print('entries:', z.namelist())
+          print('dex:', len(z.read('classes.dex')))
+          print('catvod entries:', len(zipfile.ZipFile('catvod-api.jar').namelist()))
+          PY
 
       - name: Compile patch classes
         run: |
@@ -63,30 +70,33 @@ jobs:
       - name: Smali the patch dex
         run: |
           set -e
+          rm -rf smali_src build/patch_smali
           mkdir -p smali_src
           java -jar baksmali.jar d build/dex/classes.dex -o build/patch_smali
           cp -r build/patch_smali/com smali_src/
-          find smali_src -name '*.smali' | head
+          find smali_src -name '*.smali'
 
-      - name: Run injector
+      - name: Run injector (含基底校验与产物复查)
         run: |
           set -e
           export BAKSMALI_JAR=$PWD/baksmali.jar
           export SMALI_JAR=$PWD/smali.jar
           python3 build_patch.py
 
-      - name: Verify injected call
+      - name: Summary
         run: |
           set -e
-          mkdir -p verify
-          java -jar baksmali.jar d fish_spider_patched.jar -o verify || \
-          java -jar baksmali.jar d <(unzip -p fish_spider_patched.jar classes.dex) -o verify
-          echo "--- Push.smali 中的补丁调用 ---"
-          grep -n 'FishPushPatch' verify/com/github/catvod/spider/Push.smali
-          echo "--- 确认 so/md5 未变 ---"
-          unzip -p fish_spider_patched.jar assets/FishGuard.md5
-          echo "--- 确认补丁类存在 ---"
-          ls verify/com/github/catvod/spider/FishPushPatch.smali
+          python3 - <<'PY'
+          import hashlib, zipfile
+          p = 'fish_spider_patched.jar'
+          d = open(p, 'rb').read()
+          print('=== 产物 ===')
+          print('size:', len(d))
+          print('md5 :', hashlib.md5(d).hexdigest())
+          z = zipfile.ZipFile(p)
+          for n in z.namelist():
+              print('  %-28s %d' % (n, len(z.read(n))))
+          PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

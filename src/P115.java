@@ -223,7 +223,7 @@ public final class P115 {
     }
 
     /** 原样取文本(保留换行)，供 m3u8 等按行解析用；失败 null。 */
-    private static String httpText(String url) {
+    public static String httpText(String url) {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();

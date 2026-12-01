@@ -4,15 +4,17 @@
 fish jar 115 补丁注入器（在 CI 上跑，本机不装任何工具）。
 
 流程：
-  1. 解包 fish_spider.jar -> classes.dex
-  2. baksmali 反编译 dex -> smali 目录
-  3. 注入补丁 smali（FishPushPatch）到 com/github/catvod/spider/
-  4. 在 Push.smali 的 $host$6c1ebb3cb60973b4 方法首插入补丁调用
-  5. smali 回编译 -> classes.dex -> 替换回 jar
-  6. 校验：FishGuard.md5 不动、dex 里能查到补丁串
+  1. 校验基底 jar 的 md5 是否为当前有效版本（防止打错基底）
+  2. 解包 fish_spider.jar -> classes.dex
+  3. baksmali 反编译 dex -> smali 目录
+  4. 注入补丁 smali（FishPushPatch/P115/JunkFilter）到 com/github/catvod/spider/
+  5. 在 Push.smali 的 $host$6c1ebb3cb60973b4 与 playerContent 首插入补丁调用
+  6. smali 回编译 -> classes.dex -> 替换回 jar
+  7. 校验：FishGuard 两个 so 与 md5 一字不动、类集合零丢失、注入点存在
 
 只依赖 CI 环境里的 baksmali/smali jar，本机零安装。
 """
+import hashlib
 import os
 import re
 import shutil
@@ -25,6 +27,9 @@ JAR_IN = os.path.join(ROOT, "fish_spider.jar")
 WORK = os.path.join(ROOT, "work")
 SMALI_DIR = os.path.join(WORK, "smali")
 JAR_OUT = os.path.join(ROOT, "fish_spider_patched.jar")
+
+# 当前有效基底版本的 md5。换 fish 版本时改这里，构建会先校验，避免拿错包打补丁。
+BASE_MD5 = "2060e2de432396fb0244d0f0f4f56702"
 
 # CI 里由 workflow 下载好的 smali/baksmali
 BAKSMALI = os.environ.get("BAKSMALI_JAR", "baksmali.jar")
@@ -39,6 +44,23 @@ if not os.path.isfile(PATCH_SMALI_SRC):
     _alt = os.path.join(ROOT, "smali_src", "FishPushPatch.smali")
     if os.path.isfile(_alt):
         PATCH_SMALI_SRC = _alt
+
+
+def check_base():
+    """基底 md5 必须与 BASE_MD5 一致，否则直接失败。
+
+    理由：补丁按方法名注入，若基底换了版本，注入点可能移位或消失，
+    打出来的包会静默损坏（宿主表现为 spider not found）。
+    """
+    d = open(JAR_IN, "rb").read()
+    h = hashlib.md5(d).hexdigest()
+    print("基底 jar: %d B  md5=%s" % (len(d), h))
+    if BASE_MD5 and h != BASE_MD5:
+        raise SystemExit(
+            "基底版本不符：期望 %s，实际 %s。\n"
+            "如确需在新版本上打补丁，请先确认注入点仍在，再更新 BASE_MD5。"
+            % (BASE_MD5, h))
+    print("基底版本校验通过")
 
 
 def run(cmd, **kw):
@@ -129,6 +151,11 @@ def _find_body(lines, m_idx, n_params):
             continue
         if s.startswith(skip_prefix):
             continue
+        # 若第一条是 try 起点或 catch 标签，插入会破坏异常表 -> 拒绝
+        if s.startswith("try") or s.startswith(":catch") or s.startswith(".catch"):
+            raise SystemExit(
+                "注入点落在 try/catch 结构内（%s 行 %d），会破坏异常表，已中止。"
+                % (lines[i].strip()[:60], i + 1))
         ins_at = i
         break
     return ins_at, use_registers, locals_n, reg_line
@@ -191,7 +218,7 @@ def inject_call():
 
 
 def inject_player():
-    """playerContent：115 占位出清晰度菜单。"""
+    """playerContent：115 占位出清晰度菜单 + 去广告。"""
     path = os.path.join(SMALI_DIR, TARGET_CLASS)
     # 实例方法 (String flag, String id, List)：this + 3 = 4 个参数寄存器
     _inject(
@@ -199,6 +226,66 @@ def inject_player():
         "    invoke-static/range {p2 .. p2}, Lcom/github/catvod/spider/FishPushPatch;->player115(Ljava/lang/String;)Ljava/lang/String;",
         "fishpatch_player_skip")
     print("清晰度分支处理完成 playerContent")
+
+
+def inject_proxy():
+    """给 Push 加 proxy 方法，把 localProxy 请求转给补丁的去广告出口。
+
+    Push 原本没有 proxy（走基类默认），这里新增一个同名覆写：
+    proxy(Map) -> 先问补丁，补丁返回 null 再交 super。
+    """
+    path = os.path.join(SMALI_DIR, TARGET_CLASS)
+    if not os.path.isfile(path):
+        raise SystemExit("找不到 %s" % TARGET_CLASS)
+    lines = open(path, encoding="utf-8").read().split("\n")
+
+    # 已存在则跳过（幂等）
+    for ln in lines:
+        if ln.strip().startswith(".method") and "proxy(" in ln:
+            print("  Push 已有 proxy 方法，跳过新增")
+            return True
+
+    # 在类末尾的 .end class 前插入新方法
+    idx = None
+    for i, ln in enumerate(lines):
+        if ln.strip() == ".end class":
+            idx = i
+            break
+    if idx is None:
+        raise SystemExit("找不到 .end class")
+
+    block = [
+        "",
+        ".method public proxy(Ljava/util/Map;)[Ljava/lang/Object;",
+        "    .locals 2",
+        "    .annotation system Ldalvik/annotation/Signature;",
+        "        value = {",
+        '            "(",',
+        '            "Ljava/util/Map<",',
+        '            "Ljava/lang/String;",',
+        '            "Ljava/lang/String;",',
+        '            ">;",',
+        '            ")[Ljava/lang/Object;"',
+        "        }",
+        "    .end annotation",
+        "",
+        "    # === FishPushPatch: 去广告 localProxy 出口 ===",
+        "    invoke-static {p1}, Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)[Ljava/lang/Object;",
+        "    move-result-object v0",
+        "    if-eqz v0, :fishpatch_proxy_pass",
+        "    return-object v0",
+        "    :fishpatch_proxy_pass",
+        "    # 未命中交回宿主基类",
+        "    invoke-super {p0, p1}, Lcom/github/catvod/crawler/Spider;->proxy(Ljava/util/Map;)[Ljava/lang/Object;",
+        "    move-result-object v0",
+        "    return-object v0",
+        ".end method",
+        "",
+    ]
+    lines[idx:idx] = block
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print("  已新增 Push.proxy 方法")
+    return True
 
 
 def rebuild():
@@ -234,37 +321,101 @@ def rebuild():
 
 
 def verify():
+    """产物校验：加固文件一字不动 + 类集合零丢失 + 注入点真实存在。
+
+    之前的坑：只看 dex 里有补丁字符串不够，注入指令可能落在非法位置，
+    宿主加载时 VerifyError，表现成 spider not found。故此处反编译产物复查。
+    """
     ok = True
-    with zipfile.ZipFile(JAR_OUT) as z:
+    with zipfile.ZipFile(JAR_OUT) as z, zipfile.ZipFile(JAR_IN) as zi:
         names = z.namelist()
-        # so 与 md5 必须与原件一致
-        with zipfile.ZipFile(JAR_IN) as zi:
-            for f in ["assets/FishGuard-v7.so", "assets/FishGuard-v8.so", "assets/FishGuard.md5"]:
-                if f not in names:
-                    print("FAIL 缺", f); ok = False; continue
-                if z.read(f) != zi.read(f):
-                    print("FAIL 内容变了:", f); ok = False
-                else:
-                    print("OK", f, "未改动")
-        dex = z.read("classes.dex").decode("latin-1")
-        for s in ["FishPushPatch", "detail115", "player115", "原画"]:
-            if s.encode("utf-8").decode("latin-1") in dex or s in dex:
-                print("OK dex 含", s)
+        # 1) so 与 md5 必须与原件逐字节一致（FishGuard 只校验这两个 so 自身）
+        for f in ["assets/FishGuard-v7.so", "assets/FishGuard-v8.so", "assets/FishGuard.md5"]:
+            if f not in names:
+                print("FAIL 缺", f); ok = False; continue
+            if z.read(f) != zi.read(f):
+                print("FAIL 内容变了:", f); ok = False
             else:
-                print("FAIL dex 缺", s); ok = False
+                print("OK", f, "未改动")
+
+        # 2) 类集合：原有类一个都不能少
+        def classes(data):
+            return set(re.findall(rb"Lcom/github/catvod/spider/[A-Za-z0-9_$]+;", data))
+
+        old_dex = zi.read("classes.dex")
+        new_dex = z.read("classes.dex")
+        old_c, new_c = classes(old_dex), classes(new_dex)
+        lost = old_c - new_c
+        if lost:
+            print("FAIL 丢失 %d 个类:" % len(lost))
+            for x in sorted(lost)[:10]:
+                print("   -", x.decode("latin-1"))
+            ok = False
+        else:
+            print("OK 类集合零丢失（原 %d -> 新 %d）" % (len(old_c), len(new_c)))
+
+        # 3) 补丁类必须新增
+        for want in [b"FishPushPatch;", b"P115;", b"JunkFilter;"]:
+            if want in new_dex:
+                print("OK 新增类", want.decode("latin-1"))
+            else:
+                print("FAIL 缺类", want.decode("latin-1")); ok = False
+
+        # 4) 补丁方法必须被引用
+        for want in [b"detail115", b"player115"]:
+            if want in new_dex:
+                print("OK 方法引用", want.decode("latin-1"))
+            else:
+                print("FAIL 方法未引用", want.decode("latin-1")); ok = False
+
     if not ok:
         raise SystemExit("校验未通过")
     print("校验全部通过")
 
 
+def verify_smali():
+    """反编译产物，确认注入指令在 Push 方法体里且格式合法。"""
+    out = os.path.join(WORK, "verify")
+    if os.path.isdir(out):
+        shutil.rmtree(out)
+    os.makedirs(out, exist_ok=True)
+    with zipfile.ZipFile(JAR_OUT) as z:
+        open(os.path.join(WORK, "out.dex"), "wb").write(z.read("classes.dex"))
+    r = subprocess.run(["java", "-jar", BAKSMALI, "d",
+                        os.path.join(WORK, "out.dex"), "-o", out],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr[-3000:])
+        raise SystemExit("产物反编译失败（dex 结构损坏）")
+
+    push = os.path.join(out, TARGET_CLASS)
+    if not os.path.isfile(push):
+        raise SystemExit("产物里找不到 Push.smali")
+    src = open(push, encoding="utf-8").read()
+    need = [
+        ("detail115", "invoke-static/range {p1 .. p1}, Lcom/github/catvod/spider/FishPushPatch;->detail115"),
+        ("player115", "invoke-static/range {p2 .. p2}, Lcom/github/catvod/spider/FishPushPatch;->player115"),
+        ("proxy", "Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)"),
+    ]
+    for tag, frag in need:
+        if frag in src:
+            print("OK 注入点存在:", tag)
+        else:
+            raise SystemExit("FAIL 注入点缺失: %s" % tag)
+    print("产物反编译复查通过")
+
+
 def main():
+    check_base()
     extract()
     baksmali()
     inject_patch_class()
     inject_call()
     inject_player()
+    inject_proxy()
     rebuild()
     verify()
+    verify_smali()
     print("产物:", JAR_OUT)
 
 
