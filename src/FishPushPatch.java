@@ -12,7 +12,7 @@ import java.util.List;
  *    只铺 115，不带迅雷/光鸭（用户那套工具离线的文件只在 115 盘上）。
  *    未命中或异常一律 return null，交回 fish 原生流程。
  *
- * 2) m3u8 去广告：删掉与 m3u8 不同目录的分片段。
+ * 2) 广告文件处理：按 sha1 黑名单过滤选集（防播到广告）+ 删除盘上广告文件。
  */
 public final class FishPushPatch {
 
@@ -43,21 +43,22 @@ public final class FishPushPatch {
             List<String[]> vids = P115.listVideosReadOnly(s);
             if (vids == null || vids.isEmpty()) return null;
 
-            // 清广告文件：按 sha1 黑名单删盘上的广告/预览文件（移植自 p115.py _purge_by_sha1）
-            // 删除失败不影响铺线，vids 是删除前的快照，广告文件已按名字过滤掉
-            try { P115.purgeBySha1(); } catch (Throwable ignore) {}
+            // 清广告文件：异步跑，不阻塞详情页（22 条 sha1 全库搜索很慢）
+            P115.purgeAsync();
 
             String name = magnetName(s);
             String qm = enc(s);
 
-            // 只铺 115 一条线
+            // 只铺 115 一条线。集 id 里直接带 pickcode，点集时无需再查盘（省一次全库查询）
             StringBuilder sb = new StringBuilder();
             for (String[] f : vids) {
                 if (f == null || f.length < 2) continue;
                 if (sb.length() > 0) sb.append('#');
+                String pc = (f.length > 1 && f[1] != null) ? f[1] : "";
                 sb.append(clean(epName(f[0]))).append('$')
                   .append(PULL).append(FLAG_115).append('@')
-                  .append(qm).append('@').append(enc(f[0]));
+                  .append(qm).append('@').append(enc(f[0]))
+                  .append('@').append(enc(pc));
             }
             if (sb.length() == 0) return null;
 
@@ -82,7 +83,9 @@ public final class FishPushPatch {
             String target = p.length > 2 ? dec(p[2]) : "";
             if (magnet.isEmpty()) return null;
 
-            String pc = P115.pickcodeOf(magnet, target);
+            // pickcode 已编进集 id（第 4 段），直接用；老格式没有才回退查盘
+            String pc = p.length > 3 ? dec(p[3]) : "";
+            if (pc.isEmpty()) pc = P115.pickcodeOf(magnet, target);
             if (pc == null || pc.isEmpty()) return plain(magnet);
 
             // 单链播放：原画直链优先，取不到退回转码首档
@@ -94,7 +97,6 @@ public final class FishPushPatch {
             }
             if (url.isEmpty()) return plain(magnet);
 
-            if (url.contains(".m3u8")) url = "proxy://m3u8?u=" + enc(url);
             return playJson(url, hdr115());
         } catch (Throwable t) {
             return null;
@@ -111,79 +113,6 @@ public final class FishPushPatch {
             return v instanceof String ? (String) v : "";
         } catch (Throwable t) {
             return "";
-        }
-    }
-
-    // ---------- m3u8 去广告 ----------
-
-    /**
-     * 清洗 m3u8 正文：删掉与 m3u8 不同目录的分片段。
-     *
-     * 判据只用「分片路径与 m3u8 同目录」——实测最干净：
-     * 广告段来自异日期异路径，正片恒与 m3u8 同目录。
-     * 不加关键词表、不加短时长规则（两者都实测误伤正片转场）。
-     */
-    public static String cleanM3u8(String base, String text) {
-        try {
-            if (base == null || text == null || text.isEmpty()) return text;
-            if (!text.contains("#EXTINF")) return text;
-
-            String dir = base.substring(0, base.lastIndexOf('/') + 1);
-            String[] lines = text.replace("\r", "").split("\n");
-
-            StringBuilder sb = new StringBuilder(text.length());
-            String pendingExtinf = null;
-            int kept = 0;
-
-            for (String raw : lines) {
-                String ln = raw.trim();
-                if (ln.startsWith("#EXTINF")) {
-                    pendingExtinf = raw;
-                    continue;
-                }
-                if (ln.isEmpty()) continue;
-                if (ln.startsWith("#")) {
-                    if (pendingExtinf == null) sb.append(raw).append('\n');
-                    continue;
-                }
-                String abs = ln.startsWith("http") ? ln : dir + ln;
-                if (abs.startsWith(dir)) {
-                    if (pendingExtinf != null) sb.append(pendingExtinf).append('\n');
-                    sb.append(raw).append('\n');
-                    kept++;
-                }
-                pendingExtinf = null;
-            }
-
-            String result = sb.toString();
-            if (kept == 0 || !result.contains("#EXTINF")) return text;
-            if (text.contains("#EXT-X-ENDLIST") && !result.contains("#EXT-X-ENDLIST")) {
-                result = result + "#EXT-X-ENDLIST\n";
-            }
-            return result;
-        } catch (Throwable t) {
-            return text;
-        }
-    }
-
-    /**
-     * 接收 proxy://m3u8?u=<编码后的地址>，拉取并清洗后回吐。
-     */
-    public static Object[] proxy(java.util.Map<String, String> params) {
-        try {
-            if (params == null) return null;
-            String u = params.get("u");
-            if (u == null || u.isEmpty()) return null;
-            String url = dec(u);
-            if (url.isEmpty()) return null;
-
-            String text = P115.httpText(url);
-            if (text == null || text.isEmpty()) return null;
-
-            String cleaned = cleanM3u8(url, text);
-            return new Object[]{200, "application/vnd.apple.mpegurl", cleaned.getBytes("UTF-8")};
-        } catch (Throwable t) {
-            return null;
         }
     }
 

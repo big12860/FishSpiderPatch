@@ -228,70 +228,6 @@ def inject_player():
     print("清晰度分支处理完成 playerContent")
 
 
-def inject_proxy():
-    """给 Push 加 proxy 方法，把 localProxy 请求转给补丁的去广告出口。
-
-    Push 原本没有 proxy（走基类默认），这里新增一个同名覆写：
-    proxy(Map) -> 先问补丁，补丁返回 null 再交 super。
-    """
-    path = os.path.join(SMALI_DIR, TARGET_CLASS)
-    if not os.path.isfile(path):
-        raise SystemExit("找不到 %s" % TARGET_CLASS)
-    lines = open(path, encoding="utf-8").read().split("\n")
-
-    # 已存在则跳过（幂等）
-    for ln in lines:
-        if ln.strip().startswith(".method") and "proxy(" in ln:
-            print("  Push 已有 proxy 方法，跳过新增")
-            return True
-
-    # 找类结束位置：优先 .end class，没有则追加到文件末尾
-    idx = None
-    for i, ln in enumerate(lines):
-        if ln.strip() == ".end class":
-            idx = i
-            break
-    if idx is None:
-        # baksmali 输出通常不带 .end class，直接追加到文件末尾
-        while lines and lines[-1].strip() == "":
-            lines.pop()
-        idx = len(lines)
-
-    block = [
-        "",
-        ".method public proxy(Ljava/util/Map;)[Ljava/lang/Object;",
-        "    .registers 4",
-        "    .annotation system Ldalvik/annotation/Signature;",
-        "        value = {",
-        '            "(",',
-        '            "Ljava/util/Map<",',
-        '            "Ljava/lang/String;",',
-        '            "Ljava/lang/String;",',
-        '            ">;",',
-        '            ")[Ljava/lang/Object;"',
-        "        }",
-        "    .end annotation",
-        "",
-        "    # === FishPushPatch: 去广告 localProxy 出口 ===",
-        "    invoke-static {p1}, Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)[Ljava/lang/Object;",
-        "    move-result-object v0",
-        "    if-eqz v0, :fishpatch_proxy_pass",
-        "    return-object v0",
-        "    :fishpatch_proxy_pass",
-        "    # 未命中交回宿主基类",
-        "    invoke-super {p0, p1}, Lcom/github/catvod/crawler/Spider;->proxy(Ljava/util/Map;)[Ljava/lang/Object;",
-        "    move-result-object v0",
-        "    return-object v0",
-        ".end method",
-        "",
-    ]
-    lines[idx:idx] = block
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print("  已新增 Push.proxy 方法")
-    return True
-
-
-
 def rebuild():
     out_dex = os.path.join(WORK, "classes.dex")
     if os.path.exists(out_dex):
@@ -366,7 +302,7 @@ def verify():
                 print("FAIL 缺类", want.decode("latin-1")); ok = False
 
         # 4) 补丁方法必须被引用
-        for want in [b"detail115", b"player115", b"cleanM3u8"]:
+        for want in [b"detail115", b"player115", b"purgeBySha1"]:
             if want in new_dex:
                 print("OK 方法引用", want.decode("latin-1"))
             else:
@@ -399,7 +335,6 @@ def verify_smali():
     need = [
         ("detail115", "Lcom/github/catvod/spider/FishPushPatch;->detail115(Ljava/util/List;)Ljava/lang/String;"),
         ("player115", "Lcom/github/catvod/spider/FishPushPatch;->player115(Ljava/lang/String;)Ljava/lang/String;"),
-        ("proxy", "Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)"),
 
     ]
     for tag, frag in need:
@@ -415,7 +350,6 @@ def main():
     extract()
     baksmali()
     inject_patch_class()
-    inject_proxy()
     inject_call()
     inject_player()
     rebuild()

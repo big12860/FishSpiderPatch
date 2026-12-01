@@ -287,7 +287,8 @@ public final class P115 {
             p.put("info_hash", infoHash);
             p.put("app", "android");
             p.put("app_ver", APP_VER);
-            JSONObject inner = apiPostRsa(OFFLINE_API, p, 10000);
+            // py 版实测 0.1~0.6s；超时降到 3s，避免 115 慢时详情页卡 10s
+            JSONObject inner = apiPostRsa(OFFLINE_API, p, 3000);
             if (inner == null) return null;
             String fid = inner.optString("file_id", "").trim();
             return fid.isEmpty() ? null : fid;
@@ -401,6 +402,31 @@ public final class P115 {
      *
      * @return 删除成功的文件数；黑名单为空或异常返回 0
      */
+    /** 异步清理广告文件：起 daemon 线程跑 purgeBySha1，不阻塞调用方。
+     *  用 AtomicBoolean 防重入——同一时刻只允许一个清理任务在跑。 */
+    private static final java.util.concurrent.atomic.AtomicBoolean PURGING =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    public static void purgeAsync() {
+        if (!PURGING.compareAndSet(false, true)) return;   // 已有任务在跑，直接返回
+        try {
+            Thread t = new Thread(new Runnable() {
+                public void run() {
+                    try {
+                        purgeBySha1();
+                    } catch (Throwable ignore) {
+                    } finally {
+                        PURGING.set(false);
+                    }
+                }
+            }, "P115-Purge");
+            t.setDaemon(true);
+            t.start();
+        } catch (Throwable t) {
+            PURGING.set(false);
+        }
+    }
+
     public static int purgeBySha1() {
         try {
             List<String> sha1s = loadBlacklistSha1();
