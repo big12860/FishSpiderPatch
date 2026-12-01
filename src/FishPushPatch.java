@@ -2,65 +2,115 @@ package com.github.catvod.spider;
 
 import java.net.URLDecoder;
 import java.net.URLEncoder;
-import java.util.ArrayList;
 import java.util.List;
 
 /**
- * fish jar 补丁：只做两件事，其余一切保持 fish 原生。
+ * fish jar 补丁：只做两件事。
  *
- * 1) 旧磁力查盘：fish 原本按 task_id 走 get_task_status 查，task_id 丢了就查不到。
- *    本补丁在 fish 查盘之前，先按 btih 走 get_user_task 查（零配额只读），
- *    查到 file_id 就交给 fish 原有逻辑列目录铺线。
- *    线路名、铺开格式、封面全部由 fish 自己产出，本补丁不改任何命名。
+ * 1) 旧磁力查盘铺线：fish 按 task_id 查，task_id 丢了就查不到，会重新离线。
+ *    本补丁先按 btih 走 get_user_task 查（零配额只读），命中就自己铺 115 一条线。
+ *    只铺 115，不带迅雷/光鸭（用户那套工具离线的文件只在 115 盘上）。
+ *    未命中或异常一律 return null，交回 fish 原生流程。
  *
  * 2) m3u8 去广告：删掉与 m3u8 不同目录的分片段。
  */
 public final class FishPushPatch {
 
+    private static final String PULL = "__pull__";
+    private static final String FLAG_115 = "115";
+    /** fish 原生线路名格式：115原画 · N个文件 */
+    private static final String LINE_115_FMT = "115原画 · %d个文件";
+
     private FishPushPatch() {}
 
-    // ---------- 旧磁力查盘 ----------
+    // ---------- 旧磁力查盘（自己铺线，只出 115 一条） ----------
 
     /**
-     * 按 btih 查 115 盘上是否已有该磁力（零配额只读），命中直接返回 fish 认的 JSONObject。
+     * 旧磁力查盘：盘上已有该磁力时，直接铺 115 一条线，不重新离线。
      *
-     * fish 的 C0433l0.G(String) 返回 JSONObject，h1() 用 R() 把它转成文件数组。
-     * 本方法构造同样的结构：{"files":[{...}, ...]}，字段对齐 115 文件列表。
-     *
-     * @param magnetOrHash 磁力链接或 info_hash
-     * @return 命中返回 JSONObject；查不到返回 null（交 fish 原有 get_task_status 逻辑）
+     * 只出 115 一条线（不带迅雷/光鸭），因为用户那套工具离线的文件只在 115 盘上。
+     * 集 id = __pull__115@quote(磁力)@quote(文件名)，由 player115 取直链。
      */
-    public static Object lookupJson(String magnetOrHash) {
+    public static String detail115(List<String> ids) {
         try {
-            if (magnetOrHash == null || magnetOrHash.isEmpty()) return null;
-            String ih = P115.btihOfPublic(magnetOrHash);
-            if (ih == null || ih.isEmpty()) return null;
+            if (ids == null || ids.isEmpty()) return null;
+            String id = ids.get(0);
+            if (id == null) return null;
+            String s = id.trim();
+            if (!s.toLowerCase().startsWith("magnet:")) return null;
 
-            List<String[]> vids = P115.listVideosReadOnly(magnetOrHash);
+            // 只读查询，零配额零提交。盘上没有就交回 fish 走原生离线。
+            List<String[]> vids = P115.listVideosReadOnly(s);
             if (vids == null || vids.isEmpty()) return null;
 
-            // 构造 fish 认的结构：files 数组，每项 {n=文件名, fid=真 file_id}
-            // fish 的 j1() 用 fid 拼集 id，playerContent 再用 g0(fid) 取直链。
-            org.json.JSONArray files = new org.json.JSONArray();
-            for (String[] v : vids) {
-                if (v == null || v.length < 2) continue;
-                String vid = (v.length > 2 && v[2] != null && !v[2].isEmpty()) ? v[2] : v[1];
-                org.json.JSONObject f = new org.json.JSONObject();
-                f.put("n", v[0]);        // 文件名
-                f.put("fid", vid);       // 真 file_id（filterJunk 第 3 位）
-                f.put("pc", v[1]);       // pickcode（兜底用）
-                f.put("s", 0);
-                files.put(f);
-            }
-            if (files.length() == 0) return null;
+            // 清广告文件：按 sha1 黑名单删盘上的广告/预览文件（移植自 p115.py _purge_by_sha1）
+            // 删除失败不影响铺线，vids 是删除前的快照，广告文件已按名字过滤掉
+            try { P115.purgeBySha1(); } catch (Throwable ignore) {}
 
-            org.json.JSONObject out = new org.json.JSONObject();
-            out.put("files", files);
-            out.put("state", true);
-            out.put("count", files.length());
-            return out;
+            String name = magnetName(s);
+            String qm = enc(s);
+
+            // 只铺 115 一条线
+            StringBuilder sb = new StringBuilder();
+            for (String[] f : vids) {
+                if (f == null || f.length < 2) continue;
+                if (sb.length() > 0) sb.append('#');
+                sb.append(clean(epName(f[0]))).append('$')
+                  .append(PULL).append(FLAG_115).append('@')
+                  .append(qm).append('@').append(enc(f[0]));
+            }
+            if (sb.length() == 0) return null;
+
+            String lineName = String.format(LINE_115_FMT, vids.size());
+            return vodJson(s, name, lineName, sb.toString(), picOf(s));
         } catch (Throwable t) {
             return null;
+        }
+    }
+
+    /**
+     * 点集：115 取直链单链播放（保持 fish 原有单链行为，不铺画质菜单）。
+     */
+    public static String player115(String id) {
+        try {
+            if (id == null || !id.startsWith(PULL)) return null;
+            String[] p = id.substring(PULL.length()).split("@", -1);
+            String flag = p.length > 0 ? p[0] : "";
+            if (!FLAG_115.equals(flag)) return null;
+
+            String magnet = p.length > 1 ? dec(p[1]) : "";
+            String target = p.length > 2 ? dec(p[2]) : "";
+            if (magnet.isEmpty()) return null;
+
+            String pc = P115.pickcodeOf(magnet, target);
+            if (pc == null || pc.isEmpty()) return plain(magnet);
+
+            // 单链播放：原画直链优先，取不到退回转码首档
+            String[] r = P115.getDirectUrl(pc);
+            String url = (r != null && r[0] != null && !r[0].isEmpty()) ? r[0] : "";
+            if (url.isEmpty()) {
+                List<String[]> qs = P115.videoQualities(pc);
+                if (qs != null && !qs.isEmpty() && qs.get(0)[1] != null) url = qs.get(0)[1];
+            }
+            if (url.isEmpty()) return plain(magnet);
+
+            if (url.contains(".m3u8")) url = "proxy://m3u8?u=" + enc(url);
+            return playJson(url, hdr115());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /** 封面：反射调 fish 自己的 Push.g(String)。 */
+    private static String picOf(String url) {
+        try {
+            Class<?> cls = Class.forName("com.github.catvod.spider.Push");
+            java.lang.reflect.Method m = cls.getDeclaredMethod("g", String.class);
+            m.setAccessible(true);
+            Object v = m.invoke(null, url);
+            return v instanceof String ? (String) v : "";
+        } catch (Throwable t) {
+            return "";
         }
     }
 
@@ -137,43 +187,131 @@ public final class FishPushPatch {
         }
     }
 
-    /**
-     * 包装 playerContent 的返回 JSON：把 "url" 里的 m3u8 换成 localProxy。
-     */
-    public static String wrapJson(String json) {
-        try {
-            if (json == null || json.isEmpty()) return json;
-            if (!json.contains(".m3u8")) return json;
-
-            String key = "\"url\":\"";
-            int i = json.indexOf(key);
-            if (i < 0) return json;
-            int start = i + key.length();
-            int end = start;
-            while (end < json.length()) {
-                char c = json.charAt(end);
-                if (c == '\\') { end += 2; continue; }
-                if (c == '"') break;
-                end++;
-            }
-            if (end >= json.length()) return json;
-
-            String url = json.substring(start, end);
-            if (!url.contains(".m3u8")) return json;
-            if (url.startsWith("proxy://")) return json;
-
-            String wrapped = "proxy://m3u8?u=" + URLEncoder.encode(url, "UTF-8");
-            return json.substring(0, start) + wrapped + json.substring(end);
-        } catch (Throwable t) {
-            return json;
-        }
-    }
-
     private static String dec(String s) {
         try {
             return URLDecoder.decode(s == null ? "" : s, "UTF-8");
         } catch (Exception e) {
             return s == null ? "" : s;
         }
+    }
+
+    private static String enc(String s) {
+        try {
+            return URLEncoder.encode(s == null ? "" : s, "UTF-8");
+        } catch (Exception e) {
+            return s == null ? "" : s;
+        }
+    }
+
+    /** 磁力显示名：优先 dn= 参数，无 dn 退 btih 前 8 位。 */
+    private static String magnetName(String magnet) {
+        if (magnet == null) return "";
+        String name = "";
+        int i = magnet.indexOf("dn=");
+        if (i >= 0) {
+            int s = i + 3;
+            int e = magnet.indexOf('&', s);
+            name = dec(e >= 0 ? magnet.substring(s, e) : magnet.substring(s));
+        }
+        if (name.isEmpty()) {
+            int b = magnet.indexOf("btih:");
+            if (b >= 0) {
+                String h = magnet.substring(b + 5);
+                int e = h.indexOf('&');
+                if (e >= 0) h = h.substring(0, e);
+                name = "Push " + (h.length() > 8 ? h.substring(0, 8) : h);
+            }
+        }
+        return clean(name);
+    }
+
+    /** 选集串保留字清洗：# 与 $ 会拆坏 vod_play_url 结构。 */
+    private static String clean(String s) {
+        return s == null ? "" : s.replace('#', ' ').replace('$', ' ');
+    }
+
+    /** 集名显示：去掉与文件名同名的冗余目录前缀，只影响标签不影响 target 精确匹配。 */
+    private static String epName(String path) {
+        if (path == null || path.isEmpty()) return "";
+        String p = path.replace('\\', '/');
+        int i = p.lastIndexOf('/');
+        if (i < 0) return p;
+        String dir = p.substring(0, i);
+        String base = p.substring(i + 1);
+        int dot = base.lastIndexOf('.');
+        String stem = dot > 0 ? base.substring(0, dot) : base;
+        int j = dir.lastIndexOf('/');
+        String leaf = j >= 0 ? dir.substring(j + 1) : dir;
+        if (leaf.equalsIgnoreCase(stem)) return base;
+        return dir + '/' + base;
+    }
+
+    // ---------- JSON 组装 ----------
+
+    private static String vodJson(String id, String name, String playFrom, String playUrl, String pic) {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"list\":[{")
+          .append("\"vod_id\":").append(q(id)).append(',')
+          .append("\"vod_name\":").append(q(name)).append(',')
+          .append("\"vod_pic\":").append(q(pic == null ? "" : pic)).append(',')
+          .append("\"vod_play_from\":").append(q(playFrom)).append(',')
+          .append("\"vod_play_url\":").append(q(playUrl))
+          .append("}]}");
+        return sb.toString();
+    }
+
+    /** 单链播放 JSON。 */
+    private static String playJson(String url, java.util.Map<String, String> header) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"parse\":0,\"url\":").append(q(url == null ? "" : url)).append(",\"header\":{");
+        if (header != null && !header.isEmpty()) {
+            boolean first = true;
+            for (java.util.Map.Entry<String, String> e : header.entrySet()) {
+                if (!first) sb.append(',');
+                sb.append(q(e.getKey())).append(':').append(q(e.getValue()));
+                first = false;
+            }
+        }
+        sb.append("}}");
+        return sb.toString();
+    }
+
+    /** 兜底：原磁力透传，交内核 DHT，永不黑屏。 */
+    private static String plain(String url) {
+        return "{\"parse\":0,\"url\":" + q(url == null ? "" : url) + ",\"header\":{}}";
+    }
+
+    private static String q(String s) {
+        if (s == null) return "\"\"";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':  sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n");  break;
+                case '\r': sb.append("\\r");  break;
+                case '\t': sb.append("\\t");  break;
+                default:
+                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
+                    else sb.append(c);
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    /** 115 转码流必须三头齐发：UA(115disk) + Cookie + Referer，缺一 403。 */
+    private static java.util.Map<String, String> hdr115() {
+        java.util.Map<String, String> m = new java.util.LinkedHashMap<String, String>();
+        try {
+            String[] h = P115.qualityHeaders();
+            m.put("User-Agent", h[0]);
+            if (h[1] != null && !h[1].isEmpty()) m.put("Cookie", h[1]);
+        } catch (Throwable ignore) {
+        }
+        m.put("Referer", "https://www.115.com/");
+        return m;
     }
 }

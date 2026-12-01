@@ -33,6 +33,8 @@ public final class P115 {
     private static final String FILES_API = "https://webapi.115.com/files";
     private static final String SEARCH_API = "https://webapi.115.com/files/search";
     private static final String VIDEO_API = "https://webapi.115.com/files/video";
+    private static final String RB_DELETE_API = "https://webapi.115.com/rb/delete";
+    private static final String JUNK_BL_PATH = "/storage/emulated/0/tmp/blacklist/junk_blacklist.json";
     private static final String UA = "Mozilla/5.0 115disk/36.2.28 115Browser/36.2.28 115wangpan_android/36.2.28";
     private static final String APP_VER = "36.2.28";
     private static final String[] VIDEO_EXT = {".mp4", ".mkv", ".avi", ".ts", ".mov", ".flv", ".wmv", ".rmvb", ".iso"};
@@ -376,11 +378,95 @@ public final class P115 {
                 }
                 if (pc.isEmpty() || !isVideo(nm)) continue;
                 String sha = it.optString("sha", it.optString("sha1", ""));
+
                 // 第四位是真 file_id：fish 的 g0(fid) 取直链用它，pickcode 只作兜底
                 String vid = subFid.isEmpty() ? pc : subFid;
                 out.add(new String[]{prefix + nm, pc, sha, vid});
             }
         } catch (Exception ignore) {
+        }
+        return out;
+    }
+
+    // ---------- 广告文件清理（按 sha1 黑名单删除盘上文件，移植自 p115.py _purge_by_sha1） ----------
+
+    /**
+     * 按 sha1s 黑名单清理盘上广告文件。
+     *
+     * 逻辑（对齐 py 版）：
+     *   1. 读 /storage/emulated/0/tmp/blacklist/junk_blacklist.json 的 sha1s
+     *   2. 每个 sha1 作搜索词调 SEARCH_API 搜全盘（改名/换目录都能命中）
+     *   3. 只取 sha 精确匹配的条目，收集 fid
+     *   4. 批量 POST /rb/delete 删除（每批 100，aid=1 必带，否则隐藏文件静默失败）
+     *
+     * @return 删除成功的文件数；黑名单为空或异常返回 0
+     */
+    public static int purgeBySha1() {
+        try {
+            List<String> sha1s = loadBlacklistSha1();
+            if (sha1s.isEmpty()) return 0;
+            int nDel = 0;
+            for (String sha : sha1s) {
+                try {
+                    String url = SEARCH_API + "?search_value=" + URLEncoder.encode(sha, "UTF-8")
+                               + "&limit=200&offset=0";
+                    String resp = http("GET", url, null, null);
+                    if (resp == null) continue;
+                    JSONObject js = new JSONObject(resp);
+                    Object d = js.opt("data");
+                    JSONArray arr;
+                    if (d instanceof JSONArray) arr = (JSONArray) d;
+                    else if (d instanceof JSONObject) arr = ((JSONObject) d).optJSONArray("list");
+                    else arr = js.optJSONArray("list");
+                    if (arr == null) continue;
+
+                    List<String> fids = new ArrayList<>();
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject it = arr.optJSONObject(i);
+                        if (it == null) continue;
+                        String fid = it.optString("fid", "");
+                        String shaIn = it.optString("sha", it.optString("sha1", "")).toUpperCase();
+                        if (!fid.isEmpty() && shaIn.equals(sha)) fids.add(fid);
+                    }
+                    // 每批 100 删
+                    for (int i = 0; i < fids.size(); i += 100) {
+                        int end = Math.min(i + 100, fids.size());
+                        StringBuilder body = new StringBuilder();
+                        for (int j = i; j < end; j++) {
+                            if (body.length() > 0) body.append('&');
+                            body.append("fid[").append(j - i).append("]=")
+                                .append(URLEncoder.encode(fids.get(j), "UTF-8"));
+                        }
+                        // aid=1 必带：否则命中目录含隐藏文件时静默 errno=800007
+                        body.append("&aid=1&ignore_warn=1");
+                        String r2 = http("POST", RB_DELETE_API, body.toString(),
+                                         "application/x-www-form-urlencoded");
+                        if (r2 != null && r2.contains("\"state\":true")) nDel += (end - i);
+                    }
+                } catch (Exception ignore) {
+                }
+            }
+            return nDel;
+        } catch (Throwable t) {
+            return 0;
+        }
+    }
+
+    /** 读黑名单 json 的 sha1s，大写去重。文件缺失返回空表。 */
+    private static List<String> loadBlacklistSha1() {
+        List<String> out = new ArrayList<>();
+        try {
+            String s = readFile(JUNK_BL_PATH);
+            if (s == null || s.isEmpty()) return out;
+            JSONObject js = new JSONObject(s);
+            JSONArray arr = js.optJSONArray("sha1s");
+            if (arr == null) return out;
+            java.util.Set<String> seen = new java.util.HashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                String v = arr.optString(i, "").trim().toUpperCase();
+                if (!v.isEmpty() && seen.add(v)) out.add(v);
+            }
+        } catch (Throwable ignore) {
         }
         return out;
     }
@@ -518,7 +604,8 @@ public final class P115 {
     }
 
     private static List<String[]> filterJunk(List<String[]> vids) {
-        List<String[]> kept = JunkFilter.filter(vids); // 外置 sha1 指纹过滤(内容指纹, 与文件名/路径无关)
+        // 115 只按 sha1 内容指纹过滤；names/CJK/拉丁词是 PikPak 的口径，115 不用
+        List<String[]> kept = JunkFilter.filterSha1Only(vids);
         List<String[]> out = new ArrayList<>();
         java.util.Set<String> seen = new java.util.HashSet<>();
         // 保留第四位 fid（fish 的 g0 取直链要用），没有则退 pickcode

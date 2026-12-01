@@ -99,6 +99,24 @@ public final class JunkFilter {
         return isJunk(name, null);
     }
 
+    /** 115 专用：只按 sha1 内容指纹判定，不碰文件名（names/CJK/拉丁词都是 PikPak 的口径）。 */
+    public static boolean isJunkSha1(String sha1) {
+        reload();
+        if (sha1 == null || sha1.isEmpty()) return false;
+        return sha1s.contains(sha1.toUpperCase());
+    }
+
+    /** 115 专用过滤：只删 sha1 命中的条目，全部命中时退回原列表（单文件磁力保底）。 */
+    public static List<String[]> filterSha1Only(List<String[]> vids) {
+        if (vids == null || vids.isEmpty()) return vids;
+        List<String[]> kept = new ArrayList<>();
+        for (String[] v : vids) {
+            String sha = v.length > 2 ? v[2] : null;
+            if (!isJunkSha1(sha)) kept.add(v);
+        }
+        return kept.isEmpty() ? vids : kept;
+    }
+
     /** 过滤列表；全部命中时退回原列表（单文件磁力保底）。list 元素 [name, id, ...]。 */
     public static List<String[]> filter(List<String[]> vids) {
         if (vids == null || vids.isEmpty()) return vids;

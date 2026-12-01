@@ -292,182 +292,6 @@ def inject_proxy():
 
 
 
-def inject_player_wrap():
-    """在 playerContent 的返回处包一层去广告：把返回 JSON 里的 m3u8 地址换成 localProxy。
-
-    定位方式：找 playerContent 方法里 `return-object` 前的位置不现实（多个分支），
-    改为在方法首取结果后统一处理 —— 用补丁的 wrapJson() 处理整个返回串。
-    """
-    path = os.path.join(SMALI_DIR, TARGET_CLASS)
-    lines = open(path, encoding="utf-8").read().split("\n")
-
-    m_idx = None
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith(".method") and "playerContent(" in ln:
-            m_idx = i
-            break
-    if m_idx is None:
-        raise SystemExit("找不到 playerContent")
-
-    # 找到 .method 行，改签名后的第一件事：把整个方法包进 wrapper
-    # 做法：在方法体首插「先算原结果」，太复杂；改用更简单可靠的方式：
-    # 给 Push 加一个 public playerContentRaw 别名不可行（宿主只认 playerContent）。
-    #
-    # 最终方案：在 playerContent 的每个 return-object 前插 wrap 调用 —— 分支太多。
-    # 改用：在方法首把 p2（id）记下，方法尾统一 wrap 不可行（多 return）。
-    #
-    # 实际可行方案：用 smali 的 .catch 不行。采用「重命名原方法 + 新增包装方法」：
-    #   1) playerContent 改名为 playerContentInner
-    #   2) 新增 playerContent，调 Inner 后 wrap 再返回
-    for i in range(m_idx, min(m_idx + 3, len(lines))):
-        if ".method" in lines[i] and "playerContent(" in lines[i]:
-            lines[i] = lines[i].replace("playerContent(", "playerContentInner(")
-            break
-
-    # 安全检查：确认没有其他类直接调 Push.playerContent（否则改名会断链）
-    bad = []
-    for root, _, files in os.walk(SMALI_DIR):
-        for fn in files:
-            if not fn.endswith(".smali") or fn == "Push.smali":
-                continue
-            fp = os.path.join(root, fn)
-            try:
-                txt = open(fp, encoding="utf-8").read()
-            except Exception:
-                continue
-            if "Lcom/github/catvod/spider/Push;->playerContent(" in txt:
-                bad.append(fn)
-    if bad:
-        raise SystemExit("有其他类直接调 Push.playerContent，改名会断链: %s" % ", ".join(bad[:5]))
-    print("  安全检查通过：无外部引用")
-
-
-    # 在类末尾追加新的 playerContent 包装方法
-    while lines and lines[-1].strip() == "":
-        lines.pop()
-    block = [
-        "",
-        ".method public playerContent(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;)Ljava/lang/String;",
-        "    .registers 6",
-        "    .annotation system Ldalvik/annotation/Signature;",
-        "        value = {",
-        '            "(",',
-        '            "Ljava/lang/String;",',
-        '            "Ljava/lang/String;",',
-        '            "Ljava/util/List<",',
-        '            "Ljava/lang/String;",',
-        '            ">;",',
-        '            ")Ljava/lang/String;"',
-        "        }",
-        "    .end annotation",
-        "",
-        "    # === FishPushPatch: 原逻辑 -> 去广告包装 ===",
-        "    invoke-virtual {p0, p1, p2, p3}, Lcom/github/catvod/spider/Push;->playerContentInner(Ljava/lang/String;Ljava/lang/String;Ljava/util/List;)Ljava/lang/String;",
-        "    move-result-object v0",
-        "    invoke-static {v0}, Lcom/github/catvod/spider/FishPushPatch;->wrapJson(Ljava/lang/String;)Ljava/lang/String;",
-        "    move-result-object v1",
-        "    return-object v1",
-        ".end method",
-        "",
-    ]
-    lines.extend(block)
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print("  playerContent 已包上去广告")
-
-
-
-def inject_lookup():
-    """在 fish 的 C0433l0.G(String) 方法首注入「先按 btih 查盘」。
-
-    G 是 fish 查盘的唯一入口，返回 JSONObject。本注入：
-      - 用 p1（magnet/hash）调补丁 lookupByHash 拿 file_id
-      - 拿到就构造 fish 认的 JSON 直接返回，走 fish 原有列目录铺线
-      - 拿不到就继续跑 fish 原逻辑（get_task_status）
-    """
-    path = os.path.join(SMALI_DIR, "com/github/catvod/spider/merge/A/C0433l0.smali")
-    if not os.path.isfile(path):
-        # 类名可能不同，全盘找含 G(String)JSONObject 的类
-        found = None
-        for root, _, fs in os.walk(SMALI_DIR):
-            for fn in fs:
-                if not fn.endswith(".smali"): continue
-                fp = os.path.join(root, fn)
-                try: t = open(fp, encoding="utf-8").read()
-                except Exception: continue
-                if "get_task_status" in t and " G(Ljava/lang/String;)Lorg/json/JSONObject;" in t:
-                    found = fp; break
-            if found: break
-        if not found:
-            print("  [跳过] 找不到查盘类，仅保留去广告")
-            return False
-        path = found
-        print("  查盘类定位到:", os.path.relpath(path, SMALI_DIR))
-
-    lines = open(path, encoding="utf-8").read().split("\n")
-
-    m_idx = None
-    for i, ln in enumerate(lines):
-        st = ln.strip()
-        if st.startswith(".method") and " G(" in st and "Ljava/lang/String;)Lorg/json/JSONObject;" in st:
-            m_idx = i
-            break
-    if m_idx is None:
-        print("  [跳过] 该类无 G 方法，仅保留去广告")
-        return False
-
-    # 找 .locals / .registers
-    locals_n = None
-    use_reg = False
-    reg_line = None
-    for i in range(m_idx, min(m_idx + 20, len(lines))):
-        st = lines[i].strip()
-        m = re.match(r"\.locals\s+(\d+)", st)
-        if m:
-            locals_n = int(m.group(1)); reg_line = i; break
-        m2 = re.match(r"\.registers\s+(\d+)", st)
-        if m2:
-            # 实例方法 + 1 个 String 参数 = 2 个参数寄存器
-            locals_n = int(m2.group(1)) - 2; reg_line = i; use_reg = True; break
-    if locals_n is None:
-        print("  [跳过] G 方法无寄存器声明")
-        return False
-
-    if use_reg:
-        lines[reg_line] = re.sub(r"\.registers\s+\d+", ".registers %d" % (locals_n + 2 + 1), lines[reg_line])
-    else:
-        lines[reg_line] = re.sub(r"\.locals\s+\d+", ".locals %d" % (locals_n + 1), lines[reg_line])
-    r0 = locals_n
-
-    # 找第一条真实指令
-    skip = (".param", ".prologue", ".line", ".local", ".end local", ".source", ".end param", "#")
-    ins_at = reg_line + 1
-    for i in range(reg_line + 1, min(reg_line + 40, len(lines))):
-        st = lines[i].strip()
-        if not st: continue
-        if st.startswith(skip): continue
-        if st.startswith("try") or st.startswith(".catch"):
-            print("  [跳过] G 方法首是 try 结构，避免破坏异常表")
-            return False
-        ins_at = i; break
-
-    block = [
-        "    # === FishPushPatch: 先按 btih 查盘 ===",
-        "    invoke-static {p1}, Lcom/github/catvod/spider/FishPushPatch;->lookupJson(Ljava/lang/String;)Ljava/lang/Object;",
-        "    move-result-object v%d" % r0,
-        "    if-eqz v%d, :fishpatch_lookup_miss" % r0,
-        "    # 命中：直接返回构造好的 JSONObject，走 fish 原有铺线",
-        "    check-cast v%d, Lorg/json/JSONObject;" % r0,
-        "    return-object v%d" % r0,
-        "    :fishpatch_lookup_miss",
-        "    # === patch end ===",
-    ]
-    lines[ins_at:ins_at] = block
-
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print("  G 方法已注入 btih 查盘")
-    return True
-
-
 def rebuild():
     out_dex = os.path.join(WORK, "classes.dex")
     if os.path.exists(out_dex):
@@ -542,7 +366,7 @@ def verify():
                 print("FAIL 缺类", want.decode("latin-1")); ok = False
 
         # 4) 补丁方法必须被引用
-        for want in [b"lookupJson", b"cleanM3u8", b"wrapJson"]:
+        for want in [b"detail115", b"player115", b"cleanM3u8"]:
             if want in new_dex:
                 print("OK 方法引用", want.decode("latin-1"))
             else:
@@ -573,8 +397,10 @@ def verify_smali():
         raise SystemExit("产物里找不到 Push.smali")
     src = open(push, encoding="utf-8").read()
     need = [
+        ("detail115", "Lcom/github/catvod/spider/FishPushPatch;->detail115(Ljava/util/List;)Ljava/lang/String;"),
+        ("player115", "Lcom/github/catvod/spider/FishPushPatch;->player115(Ljava/lang/String;)Ljava/lang/String;"),
         ("proxy", "Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)"),
-        ("wrapJson", "Lcom/github/catvod/spider/FishPushPatch;->wrapJson(Ljava/lang/String;)Ljava/lang/String;"),
+
     ]
     for tag, frag in need:
         if frag in src:
@@ -590,8 +416,8 @@ def main():
     baksmali()
     inject_patch_class()
     inject_proxy()
-    inject_player_wrap()
-    inject_lookup()
+    inject_call()
+    inject_player()
     rebuild()
     verify()
     verify_smali()
