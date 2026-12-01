@@ -375,6 +375,80 @@ def inject_player_wrap():
     print("  playerContent 已包上去广告")
 
 
+
+def inject_lookup():
+    """在 fish 的 C0433l0.G(String) 方法首注入「先按 btih 查盘」。
+
+    G 是 fish 查盘的唯一入口，返回 JSONObject。本注入：
+      - 用 p1（magnet/hash）调补丁 lookupByHash 拿 file_id
+      - 拿到就构造 fish 认的 JSON 直接返回，走 fish 原有列目录铺线
+      - 拿不到就继续跑 fish 原逻辑（get_task_status）
+    """
+    path = os.path.join(SMALI_DIR, "com/github/catvod/spider/merge/A/C0433l0.smali")
+    if not os.path.isfile(path):
+        raise SystemExit("找不到 C0433l0.smali")
+
+    lines = open(path, encoding="utf-8").read().split("\n")
+
+    m_idx = None
+    for i, ln in enumerate(lines):
+        st = ln.strip()
+        if st.startswith(".method") and " G(" in st and "Ljava/lang/String;)Lorg/json/JSONObject;" in st:
+            m_idx = i
+            break
+    if m_idx is None:
+        raise SystemExit("找不到 G 方法")
+
+    # 找 .locals / .registers
+    locals_n = None
+    use_reg = False
+    reg_line = None
+    for i in range(m_idx, min(m_idx + 20, len(lines))):
+        st = lines[i].strip()
+        m = re.match(r"\.locals\s+(\d+)", st)
+        if m:
+            locals_n = int(m.group(1)); reg_line = i; break
+        m2 = re.match(r"\.registers\s+(\d+)", st)
+        if m2:
+            # 实例方法 + 1 个 String 参数 = 2 个参数寄存器
+            locals_n = int(m2.group(1)) - 2; reg_line = i; use_reg = True; break
+    if locals_n is None:
+        raise SystemExit("G 方法找不到寄存器声明")
+
+    if use_reg:
+        lines[reg_line] = re.sub(r"\.registers\s+\d+", ".registers %d" % (locals_n + 2 + 1), lines[reg_line])
+    else:
+        lines[reg_line] = re.sub(r"\.locals\s+\d+", ".locals %d" % (locals_n + 1), lines[reg_line])
+    r0 = locals_n
+
+    # 找第一条真实指令
+    skip = (".param", ".prologue", ".line", ".local", ".end local", ".source", ".end param", "#")
+    ins_at = reg_line + 1
+    for i in range(reg_line + 1, min(reg_line + 40, len(lines))):
+        st = lines[i].strip()
+        if not st: continue
+        if st.startswith(skip): continue
+        if st.startswith("try") or st.startswith(".catch"):
+            raise SystemExit("G 方法首是 try 结构，注入会破坏异常表")
+        ins_at = i; break
+
+    block = [
+        "    # === FishPushPatch: 先按 btih 查盘 ===",
+        "    invoke-static {p1}, Lcom/github/catvod/spider/FishPushPatch;->lookupJson(Ljava/lang/String;)Ljava/lang/Object;",
+        "    move-result-object v%d" % r0,
+        "    if-eqz v%d, :fishpatch_lookup_miss" % r0,
+        "    # 命中：直接返回构造好的 JSONObject，走 fish 原有铺线",
+        "    check-cast v%d, Lorg/json/JSONObject;" % r0,
+        "    return-object v%d" % r0,
+        "    :fishpatch_lookup_miss",
+        "    # === patch end ===",
+    ]
+    lines[ins_at:ins_at] = block
+
+    open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print("  G 方法已注入 btih 查盘")
+
+
 def rebuild():
     out_dex = os.path.join(WORK, "classes.dex")
     if os.path.exists(out_dex):
@@ -496,7 +570,7 @@ def main():
     baksmali()
     inject_patch_class()
     inject_proxy()
-    inject_player_wrap()
+    inject_lookup()
     rebuild()
     verify()
     verify_smali()

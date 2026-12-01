@@ -266,6 +266,8 @@ public final class P115 {
         }
     }
 
+    public static String btihOfPublic(String magnet) { return btihOf(magnet); }
+
     private static String btihOf(String magnet) {
         if (magnet == null) return null;
         Matcher m = Pattern.compile("btih:([0-9a-fA-F]{40})").matcher(magnet);
@@ -273,6 +275,8 @@ public final class P115 {
     }
 
     // ---------- 离线 ----------
+    public static String queryFileIdPublic(String infoHash) { return queryFileId(infoHash); }
+
     private static String queryFileId(String infoHash) {
         if (infoHash == null) return null;
         try {

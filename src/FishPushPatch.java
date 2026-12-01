@@ -6,19 +6,63 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * fish jar 补丁：只加去广告，其余一切保持 fish 原生。
+ * fish jar 补丁：只做两件事，其余一切保持 fish 原生。
  *
- * fish 原生已有（本补丁不碰）：
- *   - 磁力查盘铺开：h1() 会查 115/光鸭/迅雷盘上文件，铺「115原画 · N个文件」等线路
- *   - 线路命名、顺序、封面、网盘分享链、直播、字幕
+ * 1) 旧磁力查盘：fish 原本按 task_id 走 get_task_status 查，task_id 丢了就查不到。
+ *    本补丁在 fish 查盘之前，先按 btih 走 get_user_task 查（零配额只读），
+ *    查到 file_id 就交给 fish 原有逻辑列目录铺线。
+ *    线路名、铺开格式、封面全部由 fish 自己产出，本补丁不改任何命名。
  *
- * 唯一新增：m3u8 去广告（删掉与 m3u8 不同目录的分片段）。
+ * 2) m3u8 去广告：删掉与 m3u8 不同目录的分片段。
  */
 public final class FishPushPatch {
 
     private FishPushPatch() {}
 
-    // ---------- 去广告 ----------
+    // ---------- 旧磁力查盘 ----------
+
+    /**
+     * 按 btih 查 115 盘上是否已有该磁力（零配额只读），命中直接返回 fish 认的 JSONObject。
+     *
+     * fish 的 C0433l0.G(String) 返回 JSONObject，h1() 用 R() 把它转成文件数组。
+     * 本方法构造同样的结构：{"files":[{...}, ...]}，字段对齐 115 文件列表。
+     *
+     * @param magnetOrHash 磁力链接或 info_hash
+     * @return 命中返回 JSONObject；查不到返回 null（交 fish 原有 get_task_status 逻辑）
+     */
+    public static Object lookupJson(String magnetOrHash) {
+        try {
+            if (magnetOrHash == null || magnetOrHash.isEmpty()) return null;
+            String ih = P115.btihOfPublic(magnetOrHash);
+            if (ih == null || ih.isEmpty()) return null;
+
+            List<String[]> vids = P115.listVideosReadOnly(magnetOrHash);
+            if (vids == null || vids.isEmpty()) return null;
+
+            // 构造 fish 认的结构：files 数组，每项带 name/pickcode/size
+            org.json.JSONArray files = new org.json.JSONArray();
+            for (String[] v : vids) {
+                if (v == null || v.length < 2) continue;
+                org.json.JSONObject f = new org.json.JSONObject();
+                f.put("n", v[0]);        // 文件名
+                f.put("pc", v[1]);       // pickcode
+                f.put("fid", v[1]);
+                f.put("s", 0);
+                files.put(f);
+            }
+            if (files.length() == 0) return null;
+
+            org.json.JSONObject out = new org.json.JSONObject();
+            out.put("files", files);
+            out.put("state", true);
+            out.put("count", files.length());
+            return out;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    // ---------- m3u8 去广告 ----------
 
     /**
      * 清洗 m3u8 正文：删掉与 m3u8 不同目录的分片段。
@@ -26,10 +70,6 @@ public final class FishPushPatch {
      * 判据只用「分片路径与 m3u8 同目录」——实测最干净：
      * 广告段来自异日期异路径，正片恒与 m3u8 同目录。
      * 不加关键词表、不加短时长规则（两者都实测误伤正片转场）。
-     *
-     * @param base m3u8 的 URL，用于取目录前缀
-     * @param text m3u8 原文
-     * @return 清洗后的文本；解析失败原样返回
      */
     public static String cleanM3u8(String base, String text) {
         try {
@@ -51,11 +91,9 @@ public final class FishPushPatch {
                 }
                 if (ln.isEmpty()) continue;
                 if (ln.startsWith("#")) {
-                    // 其他标签原样保留（VERSION/TARGETDURATION/ENDLIST 等）
                     if (pendingExtinf == null) sb.append(raw).append('\n');
                     continue;
                 }
-                // 分片地址
                 String abs = ln.startsWith("http") ? ln : dir + ln;
                 if (abs.startsWith(dir)) {
                     if (pendingExtinf != null) sb.append(pendingExtinf).append('\n');
@@ -66,7 +104,6 @@ public final class FishPushPatch {
             }
 
             String result = sb.toString();
-            // fail-open：没有保留任何分片，或语法不完整，原样返回
             if (kept == 0 || !result.contains("#EXTINF")) return text;
             if (text.contains("#EXT-X-ENDLIST") && !result.contains("#EXT-X-ENDLIST")) {
                 result = result + "#EXT-X-ENDLIST\n";
@@ -77,12 +114,8 @@ public final class FishPushPatch {
         }
     }
 
-    // ---------- localProxy 出口 ----------
-
     /**
      * 接收 proxy://m3u8?u=<编码后的地址>，拉取并清洗后回吐。
-     *
-     * @return Object[]{code, contentType, bytes}；非本补丁请求返回 null 交宿主
      */
     public static Object[] proxy(java.util.Map<String, String> params) {
         try {
@@ -102,38 +135,14 @@ public final class FishPushPatch {
         }
     }
 
-    // ---------- 工具 ----------
-
-    private static String dec(String s) {
-        try {
-            return URLDecoder.decode(s == null ? "" : s, "UTF-8");
-        } catch (Exception e) {
-            return s == null ? "" : s;
-        }
-    }
-
-    /** 把 m3u8 地址包成 localProxy 请求。 */
-    public static String wrap(String url) {
-        try {
-            if (url == null || !url.contains(".m3u8")) return url;
-            return "proxy://m3u8?u=" + URLEncoder.encode(url, "UTF-8");
-        } catch (Exception e) {
-            return url;
-        }
-    }
-
     /**
-     * 包装 playerContent 的整个返回 JSON：把其中的 m3u8 播放地址换成 localProxy。
-     *
-     * 只动 "url" 字段里的 m3u8 值，其余字段原样保留。
-     * 解析失败或没有 m3u8 时原样返回，绝不影响正常播放。
+     * 包装 playerContent 的返回 JSON：把 "url" 里的 m3u8 换成 localProxy。
      */
     public static String wrapJson(String json) {
         try {
             if (json == null || json.isEmpty()) return json;
             if (!json.contains(".m3u8")) return json;
 
-            // 找 "url":"xxx" 单链形态
             String key = "\"url\":\"";
             int i = json.indexOf(key);
             if (i < 0) return json;
@@ -149,13 +158,20 @@ public final class FishPushPatch {
 
             String url = json.substring(start, end);
             if (!url.contains(".m3u8")) return json;
-            // 已经是 proxy 地址则不重复包装
             if (url.startsWith("proxy://")) return json;
 
             String wrapped = "proxy://m3u8?u=" + URLEncoder.encode(url, "UTF-8");
             return json.substring(0, start) + wrapped + json.substring(end);
         } catch (Throwable t) {
             return json;
+        }
+    }
+
+    private static String dec(String s) {
+        try {
+            return URLDecoder.decode(s == null ? "" : s, "UTF-8");
+        } catch (Exception e) {
+            return s == null ? "" : s;
         }
     }
 }
