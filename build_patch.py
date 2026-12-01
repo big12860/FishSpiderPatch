@@ -94,128 +94,111 @@ def inject_patch_class():
     print("补丁类已注入，共 %d 个" % n)
 
 
-def inject_call():
-    """在 Push 的 $host$6c1ebb3cb60973b4 方法体首行插入补丁调用。"""
-    path = os.path.join(SMALI_DIR, TARGET_CLASS)
-    if not os.path.isfile(path):
-        raise SystemExit("找不到 %s" % TARGET_CLASS)
+def _find_body(lines, m_idx, n_params):
+    """返回 (插入行号, 是否用 .registers, locals 数)。
 
-    src = open(path, encoding="utf-8").read()
-    lines = src.split("\n")
-
-    # 定位目标方法
-    m_idx = None
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith(".method") and HOST_METHOD in ln:
-            m_idx = i
-            break
-    if m_idx is None:
-        raise SystemExit("找不到方法 %s" % HOST_METHOD)
-
-    # 找方法体的寄存器数与 .locals / .registers
-    locals_n = 0
-    body_start = None
+    跳过 .locals/.registers/.param/.prologue/.line 等指令前导，
+    定位到第一条真实指令，把补丁插在它前面（.param 必须在指令之前）。
+    """
+    locals_n = None
     use_registers = False
-    for i in range(m_idx, min(m_idx + 40, len(lines))):
+    reg_line = None
+    for i in range(m_idx, min(m_idx + 60, len(lines))):
         ln = lines[i].strip()
         m = re.match(r"\.locals\s+(\d+)", ln)
         if m:
             locals_n = int(m.group(1))
-            body_start = i + 1
+            reg_line = i
             break
         m2 = re.match(r"\.registers\s+(\d+)", ln)
         if m2:
-            # .registers = locals + params；参数在寄存器末尾
-            total = int(m2.group(1))
-            # 本方法 1 个参数(List)，占 1 个寄存器
-            locals_n = total - 1
-            body_start = i + 1
+            locals_n = int(m2.group(1)) - n_params
+            reg_line = i
             use_registers = True
             break
-    if body_start is None:
-        raise SystemExit("找不到 .locals 或 .registers")
+    if locals_n is None:
+        raise SystemExit("找不到 .locals / .registers")
 
-    # 提升寄存器腾出 2 个给补丁用
+    # 从寄存器声明行往后跳过所有非指令行，找第一条真实指令
+    skip_prefix = (".param", ".prologue", ".line", ".local", ".end local",
+                   ".source", ".end param", "#")
+    ins_at = reg_line + 1
+    for i in range(reg_line + 1, min(reg_line + 80, len(lines))):
+        s = lines[i].strip()
+        if not s:
+            continue
+        if s.startswith(skip_prefix):
+            continue
+        ins_at = i
+        break
+    return ins_at, use_registers, locals_n, reg_line
+
+
+def _inject(path, method_marker, n_params, call_asm, ret_label):
+    """通用注入：在方法体第一条指令前插入补丁调用，非空则直接返回。"""
+    lines = open(path, encoding="utf-8").read().split("\n")
+
+    m_idx = None
+    for i, ln in enumerate(lines):
+        if ln.strip().startswith(".method") and method_marker in ln:
+            m_idx = i
+            break
+    if m_idx is None:
+        print("警告: 未找到方法 %s，跳过" % method_marker)
+        return False
+
+    ins_at, use_registers, locals_n, reg_line = _find_body(lines, m_idx, n_params)
+
+    # 腾出 2 个局部寄存器（参数寄存器 p* 由 smali 符号化，自动跟随）
     if use_registers:
-        lines[body_start - 1] = ".registers %d" % (locals_n + 1 + 2)
+        lines[reg_line] = re.sub(r"\.registers\s+\d+",
+                                 ".registers %d" % (locals_n + n_params + 2), lines[reg_line])
     else:
-        lines[body_start - 1] = ".locals %d" % (locals_n + 2)
+        lines[reg_line] = re.sub(r"\.locals\s+\d+",
+                                 ".locals %d" % (locals_n + 2), lines[reg_line])
     r0 = locals_n
-    r1 = locals_n + 1
 
-    # 补丁调用：拿 list 参数 -> 调 detail115 -> 非空则 return-object
-    # 方法签名通常是 (Ljava/util/List;)Ljava/lang/String;
-    inject = [
-        "",
-        "    # === FishPushPatch: 115 老磁力优先查盘 ===",
-        "    invoke-static {p1}, Lcom/github/catvod/spider/FishPushPatch;->detail115(Ljava/util/List;)Ljava/lang/String;",
+    block = [
+        "    # === FishPushPatch begin ===",
+        call_asm,
         "    move-result-object v%d" % r0,
-        "    if-eqz v%d, :patch_skip" % r0,
+        "    if-eqz v%d, :%s" % (r0, ret_label),
         "    return-object v%d" % r0,
-        "    :patch_skip",
-        "    # === patch end ===",
-        "",
+        "    :%s" % ret_label,
+        "    # === FishPushPatch end ===",
     ]
-    lines[body_start:body_start] = inject
+    lines[ins_at:ins_at] = block
 
     open(path, "w", encoding="utf-8").write("\n".join(lines))
+    print("  已注入 %s（locals=%d, use_registers=%s, 行=%d）"
+          % (method_marker, locals_n, use_registers, ins_at + 1))
+    return True
+
+
+def inject_call():
+    """detailContent 实际实现体：磁力先查 115 盘，命中直接铺线。"""
+    path = os.path.join(SMALI_DIR, TARGET_CLASS)
+    if not os.path.isfile(path):
+        raise SystemExit("找不到 %s" % TARGET_CLASS)
+    # 实例方法 (List)：this + list = 2 个参数寄存器
+    ok = _inject(
+        path, HOST_METHOD, 2,
+        "    invoke-static/range {p1 .. p1}, Lcom/github/catvod/spider/FishPushPatch;->detail115(Ljava/util/List;)Ljava/lang/String;",
+        "fishpatch_detail_skip")
+    if not ok:
+        raise SystemExit("detailContent 注入失败")
     print("补丁调用已插入 %s 的 %s" % (TARGET_CLASS, HOST_METHOD))
 
 
 def inject_player():
-    """playerContent 同样插入 115 清晰度分支。"""
+    """playerContent：115 占位出清晰度菜单。"""
     path = os.path.join(SMALI_DIR, TARGET_CLASS)
-    src = open(path, encoding="utf-8").read()
-    lines = src.split("\n")
-
-    m_idx = None
-    for i, ln in enumerate(lines):
-        if ln.strip().startswith(".method") and "playerContent(" in ln:
-            m_idx = i
-            break
-    if m_idx is None:
-        print("警告: 未找到 playerContent，跳过清晰度注入")
-        return
-
-    locals_n = 0
-    body_start = None
-    use_registers = False
-    for i in range(m_idx, min(m_idx + 40, len(lines))):
-        m = re.match(r"\.locals\s+(\d+)", lines[i].strip())
-        if m:
-            locals_n = int(m.group(1))
-            body_start = i + 1
-            break
-        m2 = re.match(r"\.registers\s+(\d+)", lines[i].strip())
-        if m2:
-            # 本方法 3 个参数 (String, String, List)，占 3 个寄存器
-            locals_n = int(m2.group(1)) - 3
-            body_start = i + 1
-            use_registers = True
-            break
-    if body_start is None:
-        print("警告: playerContent 无 .locals/.registers，跳过")
-        return
-
-    if use_registers:
-        lines[body_start - 1] = ".registers %d" % (locals_n + 3 + 2)
-    else:
-        lines[body_start - 1] = ".locals %d" % (locals_n + 2)
-    r0 = locals_n
-    inject = [
-        "",
-        "    # === FishPushPatch: 115 清晰度菜单 ===",
-        "    invoke-static {p2}, Lcom/github/catvod/spider/FishPushPatch;->player115(Ljava/lang/String;)Ljava/lang/String;",
-        "    move-result-object v%d" % r0,
-        "    if-eqz v%d, :pp_skip" % r0,
-        "    return-object v%d" % r0,
-        "    :pp_skip",
-        "    # === patch end ===",
-        "",
-    ]
-    lines[body_start:body_start] = inject
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print("清晰度分支已插入 playerContent")
+    # 实例方法 (String flag, String id, List)：this + 3 = 4 个参数寄存器
+    _inject(
+        path, "playerContent(", 4,
+        "    invoke-static/range {p2 .. p2}, Lcom/github/catvod/spider/FishPushPatch;->player115(Ljava/lang/String;)Ljava/lang/String;",
+        "fishpatch_player_skip")
+    print("清晰度分支处理完成 playerContent")
 
 
 def rebuild():
