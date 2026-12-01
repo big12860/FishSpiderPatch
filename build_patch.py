@@ -46,6 +46,31 @@ if not os.path.isfile(PATCH_SMALI_SRC):
         PATCH_SMALI_SRC = _alt
 
 
+def find_host_method(smali_dir):
+    """自动探测 detailContent 的实现体方法名。
+
+    fish 的 Push.detailContent 只是壳，真实逻辑在同类的 private $host$xxx(List)String 方法里。
+    方法名带哈希，跨版本可能变，故按签名自动找：
+      1. 在 Push.smali 里找所有 .method private ... $host$...(Ljava/util/List;)Ljava/lang/String;
+      2. 取第一个（通常只有一个）
+    找不到返回 None，由调用方决定是失败还是跳过。
+    """
+    push = os.path.join(smali_dir, TARGET_CLASS)
+    if not os.path.isfile(push):
+        return None
+    pat = re.compile(r"\.method\s+\S+\s+(\$host\$[0-9a-f]+)\(Ljava/util/List;\)Ljava/lang/String;")
+    hits = []
+    for ln in open(push, encoding="utf-8"):
+        m = pat.search(ln)
+        if m:
+            hits.append(m.group(1))
+    if not hits:
+        return None
+    if len(hits) > 1:
+        print("  [警告] 找到多个候选 %s，取第一个" % hits)
+    return hits[0]
+
+
 def check_base():
     """基底 md5 必须与 BASE_MD5 一致，否则直接失败。
 
@@ -207,14 +232,19 @@ def inject_call():
     path = os.path.join(SMALI_DIR, TARGET_CLASS)
     if not os.path.isfile(path):
         raise SystemExit("找不到 %s" % TARGET_CLASS)
+    # 自动探测 detailContent 实现体（方法名带哈希，跨版本可能变）
+    host = find_host_method(SMALI_DIR)
+    if host is None:
+        raise SystemExit("找不到 detailContent 实现体 $host$ 方法，fish 结构可能变了")
+    print("  detailContent 实现体:", host)
     # 实例方法 (List)：this + list = 2 个参数寄存器
     ok = _inject(
-        path, HOST_METHOD, 2,
+        path, host, 2,
         "    invoke-static/range {p1 .. p1}, Lcom/github/catvod/spider/FishPushPatch;->detail115(Ljava/util/List;)Ljava/lang/String;",
         "fishpatch_detail_skip")
     if not ok:
         raise SystemExit("detailContent 注入失败")
-    print("补丁调用已插入 %s 的 %s" % (TARGET_CLASS, HOST_METHOD))
+    print("补丁调用已插入 %s 的 %s" % (TARGET_CLASS, host))
 
 
 def inject_player():

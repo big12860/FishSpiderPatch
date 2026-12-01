@@ -6,6 +6,67 @@ on:
   workflow_dispatch:
 
 jobs:
+  decompile:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Fetch baksmali
+        run: |
+          set -e
+          curl -sSL -o baksmali.jar https://github.com/baksmali/smali/releases/download/3.0.10/baksmali-3.0.10-fat.jar
+          python3 -c "import zipfile; zipfile.ZipFile('baksmali.jar'); print('baksmali OK')"
+
+      - name: Extract dex
+        run: |
+          set -e
+          mkdir -p work
+          python3 -c "import zipfile; z=zipfile.ZipFile('fish_spider.jar'); open('work/classes.dex','wb').write(z.read('classes.dex')); print('dex', len(z.read('classes.dex')))"
+
+      - name: Full baksmali
+        run: |
+          set -e
+          java -Xmx6g -jar baksmali.jar d work/classes.dex -o work/smali
+          echo "smali 文件数: $(find work/smali -name '*.smali' | wc -l)"
+          echo "moyu/fucking 类: $(find work/smali/moyu -name '*.smali' 2>/dev/null | wc -l)"
+
+      - name: Extract moyu/fucking smali
+        run: |
+          set -e
+          mkdir -p out
+          if [ -d work/smali/moyu ]; then
+            cp -r work/smali/moyu out/
+            echo "已提取 moyu/fucking"
+            find out/moyu -name '*.smali' | head -5
+          else
+            echo "无 moyu 包，列出顶层包："
+            ls work/smali | head -30
+          fi
+
+      - name: Dump n() method sample
+        run: |
+          set -e
+          f=$(find out/moyu -name '*.smali' 2>/dev/null | head -1)
+          if [ -n "$f" ]; then
+            echo "=== $f 前 200 行 ==="
+            head -200 "$f"
+          fi
+
+      - name: Upload smali
+        uses: actions/upload-artifact@v4
+        with:
+          name: fish-smali-full
+          path: |
+            out/
+            work/smali/
+          retention-days: 3
+
   build:
     runs-on: ubuntu-latest
     steps:
