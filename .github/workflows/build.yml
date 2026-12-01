@@ -37,7 +37,7 @@ jobs:
           javac -encoding UTF-8 -source 8 -target 8 \
             -bootclasspath android.jar \
             -d build/classes \
-            src/FishPushPatch.java src/P115.java
+            src/FishPushPatch.java src/P115.java src/JunkFilter.java
           echo "javac OK"
           find build/classes -name '*.class' | head
 
