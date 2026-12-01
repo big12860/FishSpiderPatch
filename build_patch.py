@@ -394,7 +394,7 @@ def inject_lookup():
                 fp = os.path.join(root, fn)
                 try: t = open(fp, encoding="utf-8").read()
                 except Exception: continue
-                if "get_task_status" in t:
+                if "get_task_status" in t and " G(Ljava/lang/String;)Lorg/json/JSONObject;" in t:
                     found = fp; break
             if found: break
         if not found:
@@ -542,7 +542,7 @@ def verify():
                 print("FAIL 缺类", want.decode("latin-1")); ok = False
 
         # 4) 补丁方法必须被引用
-        for want in [b"detail115", b"player115"]:
+        for want in [b"lookupJson", b"cleanM3u8", b"wrapJson"]:
             if want in new_dex:
                 print("OK 方法引用", want.decode("latin-1"))
             else:
@@ -574,6 +574,7 @@ def verify_smali():
     src = open(push, encoding="utf-8").read()
     need = [
         ("proxy", "Lcom/github/catvod/spider/FishPushPatch;->proxy(Ljava/util/Map;)"),
+        ("wrapJson", "Lcom/github/catvod/spider/FishPushPatch;->wrapJson(Ljava/lang/String;)Ljava/lang/String;"),
     ]
     for tag, frag in need:
         if frag in src:
@@ -589,6 +590,7 @@ def main():
     baksmali()
     inject_patch_class()
     inject_proxy()
+    inject_player_wrap()
     inject_lookup()
     rebuild()
     verify()
