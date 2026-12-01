@@ -245,14 +245,17 @@ def inject_proxy():
             print("  Push 已有 proxy 方法，跳过新增")
             return True
 
-    # 在类末尾的 .end class 前插入新方法
+    # 找类结束位置：优先 .end class，没有则追加到文件末尾
     idx = None
     for i, ln in enumerate(lines):
         if ln.strip() == ".end class":
             idx = i
             break
     if idx is None:
-        raise SystemExit("找不到 .end class")
+        # baksmali 输出通常不带 .end class，直接追加到文件末尾
+        while lines and lines[-1].strip() == "":
+            lines.pop()
+        idx = len(lines)
 
     block = [
         "",
