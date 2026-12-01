@@ -386,7 +386,22 @@ def inject_lookup():
     """
     path = os.path.join(SMALI_DIR, "com/github/catvod/spider/merge/A/C0433l0.smali")
     if not os.path.isfile(path):
-        raise SystemExit("找不到 C0433l0.smali")
+        # 类名可能不同，全盘找含 G(String)JSONObject 的类
+        found = None
+        for root, _, fs in os.walk(SMALI_DIR):
+            for fn in fs:
+                if not fn.endswith(".smali"): continue
+                fp = os.path.join(root, fn)
+                try: t = open(fp, encoding="utf-8").read()
+                except Exception: continue
+                if "get_task_status" in t:
+                    found = fp; break
+            if found: break
+        if not found:
+            print("  [跳过] 找不到查盘类，仅保留去广告")
+            return False
+        path = found
+        print("  查盘类定位到:", os.path.relpath(path, SMALI_DIR))
 
     lines = open(path, encoding="utf-8").read().split("\n")
 
@@ -397,7 +412,8 @@ def inject_lookup():
             m_idx = i
             break
     if m_idx is None:
-        raise SystemExit("找不到 G 方法")
+        print("  [跳过] 该类无 G 方法，仅保留去广告")
+        return False
 
     # 找 .locals / .registers
     locals_n = None
@@ -413,7 +429,8 @@ def inject_lookup():
             # 实例方法 + 1 个 String 参数 = 2 个参数寄存器
             locals_n = int(m2.group(1)) - 2; reg_line = i; use_reg = True; break
     if locals_n is None:
-        raise SystemExit("G 方法找不到寄存器声明")
+        print("  [跳过] G 方法无寄存器声明")
+        return False
 
     if use_reg:
         lines[reg_line] = re.sub(r"\.registers\s+\d+", ".registers %d" % (locals_n + 2 + 1), lines[reg_line])
@@ -429,7 +446,8 @@ def inject_lookup():
         if not st: continue
         if st.startswith(skip): continue
         if st.startswith("try") or st.startswith(".catch"):
-            raise SystemExit("G 方法首是 try 结构，注入会破坏异常表")
+            print("  [跳过] G 方法首是 try 结构，避免破坏异常表")
+            return False
         ins_at = i; break
 
     block = [
@@ -447,6 +465,7 @@ def inject_lookup():
 
     open(path, "w", encoding="utf-8").write("\n".join(lines))
     print("  G 方法已注入 btih 查盘")
+    return True
 
 
 def rebuild():
