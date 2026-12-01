@@ -1,22 +1,18 @@
 package com.github.catvod.spider;
 
-import android.text.TextUtils;
-
-import com.github.catvod.bean.Vod;
-import com.github.catvod.utils.Response;
-
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * fish jar 的 115 补丁（只做 115，PikPak 留待后续）。
  *
- * 注入点：Push.$host$6c1ebb3cb60973b4(List) 方法首行（detailContent 的实际实现体）。
+ * 注入点：Push.$host$6c1ebb3cb60973b4(List) 与 Push.playerContent 方法首。
  * 语义：命中盘上已有磁力 -> 直接铺多集线并返回；未命中/异常 -> 返回 null 回落 fish 原生。
+ *
+ * 零外部依赖：只用 JDK 标准库，不 import com.github.catvod.*，
+ * 因此 CI 不需要 catvod-api.jar，也不会因 fish/宿主 API 变动而编译失败。
  *
  * 铁律：
  *  1) 老磁力查询零配额（get_user_task 单次只读），不提交、不删除、不改盘
@@ -51,14 +47,14 @@ public final class FishPushPatch {
 
             String name = magnetName(s);
             String qm = enc(s);
-            List<String> froms = new ArrayList<>();
-            List<String> urls = new ArrayList<>();
+            List<String> froms = new ArrayList<String>();
+            List<String> urls = new ArrayList<String>();
 
             // 线1 迅雷内核：原磁力直交 DHT，永远保留且排第一
             froms.add(FLAG_THUNDER);
-            urls.add(name + '$' + s);
+            urls.add(name + "$" + s);
 
-            // 线2 115：盘上已有 -> 多文件铺多集；单文件也给一条（保持线位稳定）
+            // 线2 115：盘上已有 -> 多文件铺多集
             froms.add(FLAG_115);
             if (vids.size() > 1) {
                 StringBuilder sb = new StringBuilder();
@@ -74,13 +70,7 @@ public final class FishPushPatch {
                          + enc(vids.get(0)[0]));
             }
 
-            Vod vod = Vod.create()
-                    .id(s)
-                    .name(name)
-                    .typeName("FongMi")
-                    .playFrom(TextUtils.join("$$$", froms))
-                    .playUrl(TextUtils.join("$$$", urls));
-            return Response.create().vods(java.util.Collections.singletonList(vod)).string();
+            return vodJson(s, name, join(froms, "$$$"), join(urls, "$$$"));
         } catch (Throwable t) {
             return null;
         }
@@ -102,29 +92,107 @@ public final class FishPushPatch {
             String target = p.length > 2 ? dec(p[2]) : "";
 
             String pc = P115.pickcodeOf(magnet, target);
-            if (pc == null || pc.isEmpty()) return Response.create().url(magnet).string();
+            if (pc == null || pc.isEmpty()) return playJson(magnet, null);
 
             // 清晰度菜单：原画永远第一且不丢，其后转码各档（按高度降序）
-            List<Object> flat = new ArrayList<>();
+            List<String> flat = new ArrayList<String>();
             String[] r = P115.getDirectUrl(pc);
             if (r != null && r[0] != null && !r[0].isEmpty()) {
                 flat.add("原画");
                 flat.add(r[0]);
             }
-            for (String[] q : P115.videoQualities(pc)) {
-                flat.add(q[0]);
-                flat.add(q[1]);
+            List<String[]> qs = P115.videoQualities(pc);
+            if (qs != null) {
+                for (String[] q : qs) {
+                    flat.add(q[0]);
+                    flat.add(q[1]);
+                }
             }
-            if (flat.isEmpty()) return Response.create().url(magnet).string();
-            return Response.create().url(flat).header(hdr115()).string();
+            if (flat.isEmpty()) return playJson(magnet, null);
+            return playJson(flat, hdr115());
         } catch (Throwable t) {
             return null;
         }
     }
 
+    // ---------- JSON 组装（不依赖 org.json / catvod-api） ----------
+
+    private static String vodJson(String id, String name, String playFrom, String playUrl) {
+        StringBuilder sb = new StringBuilder(512);
+        sb.append("{\"list\":[{")
+          .append("\"vod_id\":").append(q(id)).append(',')
+          .append("\"vod_name\":").append(q(name)).append(',')
+          .append("\"vod_pic\":\"\"").append(',')
+          .append("\"vod_play_from\":").append(q(playFrom)).append(',')
+          .append("\"vod_play_url\":").append(q(playUrl))
+          .append("}]}");
+        return sb.toString();
+    }
+
+    /** url 可为 String（单链）或 List<String>（扁平画质菜单）；header 可为 null。 */
+    private static String playJson(Object url, java.util.Map<String, String> header) {
+        StringBuilder sb = new StringBuilder(256);
+        sb.append("{\"parse\":0,\"url\":");
+        if (url instanceof List) {
+            List<?> l = (List<?>) url;
+            sb.append('[');
+            for (int i = 0; i < l.size(); i++) {
+                if (i > 0) sb.append(',');
+                sb.append(q(String.valueOf(l.get(i))));
+            }
+            sb.append(']');
+        } else {
+            sb.append(q(String.valueOf(url)));
+        }
+        sb.append(",\"header\":{");
+        if (header != null && !header.isEmpty()) {
+            boolean first = true;
+            for (java.util.Map.Entry<String, String> e : header.entrySet()) {
+                if (!first) sb.append(',');
+                sb.append(q(e.getKey())).append(':').append(q(e.getValue()));
+                first = false;
+            }
+        }
+        sb.append("}}");
+        return sb.toString();
+    }
+
+    private static String q(String s) {
+        if (s == null) return "\"\"";
+        StringBuilder sb = new StringBuilder(s.length() + 16);
+        sb.append('"');
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':  sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n");  break;
+                case '\r': sb.append("\\r");  break;
+                case '\t': sb.append("\\t");  break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
+    }
+
+    private static String join(List<String> l, String sep) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < l.size(); i++) {
+            if (i > 0) sb.append(sep);
+            sb.append(l.get(i));
+        }
+        return sb.toString();
+    }
+
     /** 115 转码流必须三头齐发：UA(115disk) + Cookie + Referer，缺一 403。 */
-    private static Map<String, String> hdr115() {
-        Map<String, String> m = new HashMap<>();
+    private static java.util.Map<String, String> hdr115() {
+        java.util.Map<String, String> m = new java.util.LinkedHashMap<String, String>();
         try {
             String[] h = P115.qualityHeaders();
             m.put("User-Agent", h[0]);

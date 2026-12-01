@@ -30,23 +30,16 @@ jobs:
           curl -sSL -o android.jar https://github.com/Sable/android-platforms/raw/master/android-30/android.jar
           ls -l android.jar
 
-      - name: Fetch catvod api jar
-        run: |
-          set -e
-          curl -sSL -o catvod-api.jar https://github.com/FongMi/CatVodTVSpider/raw/main/jar/catvod-api.jar || \
-          curl -sSL -o catvod-api.jar https://raw.githubusercontent.com/big12860/CatVodSpider/main/jar/catvod-api.jar
-          ls -l catvod-api.jar
-
       - name: Compile patch classes
         run: |
           set -e
           mkdir -p build/classes
           javac -encoding UTF-8 -source 8 -target 8 \
             -bootclasspath android.jar \
-            -cp catvod-api.jar \
             -d build/classes \
             src/FishPushPatch.java src/P115.java
           echo "javac OK"
+          find build/classes -name '*.class' | head
 
       - name: Dex the classes
         run: |
