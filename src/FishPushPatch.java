@@ -37,21 +37,28 @@ public final class FishPushPatch {
             String id = ids.get(0);
             if (id == null) return null;
             String s = id.trim();
-            boolean isEd2k = P115.isEd2k(s);
-            if (!isEd2k && !s.toLowerCase().startsWith("magnet:")) return null;
+
+            // 套壳剥离：壳 push 的是 115.com/s/magnet:... 或 115.com/s/ed2k://...
+            // 剥出真链接；剥不出说明是真网盘分享链，交 fish 原生转存流程。
+            String real = P115.unwrapPush(s);
+            if (real == null) return null;
+
+            boolean isEd2k = P115.isEd2k(real);
+            if (!isEd2k && !real.toLowerCase().startsWith("magnet:")) return null;
 
             // ed2k: 一条链接只有一个文件, 天然单集, 不铺多集(对齐 py _v115_ls 直接 return [])
-            if (isEd2k) return ed2kDetail(s);
+            if (isEd2k) return ed2kDetail(s, real);
 
-            // 只读查询，零配额零提交。盘上没有就交回 fish 走原生离线。
-            List<String[]> vids = P115.listVideosReadOnly(s);
-            if (vids == null || vids.isEmpty()) return null;
+            // 磁力：必须提交离线（盒子没有内核，绝不能回落原生）。
+            // 详情页短等 12s 拿目录，拿到就铺多集；拿不到就铺单集占位，点集时再长轮询。
+            List<String[]> vids = P115.offlineList(real, 12000);
+            if (vids == null || vids.isEmpty()) return magnetPlaceholder(s, real);
 
             // 清广告文件：异步跑，不阻塞详情页（22 条 sha1 全库搜索很慢）
             P115.purgeAsync();
 
-            String name = magnetName(s);
-            String qm = enc(s);
+            String name = magnetName(real);
+            String qm = enc(real);
 
             // 只铺 115 一条线。集 id 里直接带 pickcode，点集时无需再查盘（省一次全库查询）
             StringBuilder sb = new StringBuilder();
@@ -64,37 +71,69 @@ public final class FishPushPatch {
                   .append(qm).append('@').append(enc(f[0]))
                   .append('@').append(enc(pc));
             }
-            if (sb.length() == 0) return null;
+            if (sb.length() == 0) return magnetPlaceholder(s, real);
 
             String lineName = String.format(LINE_115_FMT, vids.size());
             return vodJson(s, name, lineName, sb.toString(), picOf(s));
         } catch (Throwable t) {
+            // 兜底也绝不放行原生：能剥出真链接就铺占位线，保证磁力/ed2k 永不落内核
+            try {
+                String s0 = (ids != null && !ids.isEmpty() && ids.get(0) != null) ? ids.get(0).trim() : null;
+                String r0 = P115.unwrapPush(s0);
+                if (r0 != null) {
+                    if (P115.isEd2k(r0)) {
+                        String[] meta = P115.ed2kMeta(r0);
+                        if (meta != null) return ed2kDetail(s0, r0);
+                    } else if (r0.toLowerCase().startsWith("magnet:")) {
+                        return magnetPlaceholder(s0, r0);
+                    }
+                }
+            } catch (Throwable ignore) {
+            }
             return null;
         }
+    }
+
+    /** 磁力已提交但目录还没出文件：铺单集占位线，点集时 offlineOne 长轮询。
+     *  绝不 return null（那会回落 fish 原生 → 迅雷线 → 盒子内核崩溃）。 */
+    private static String magnetPlaceholder(String s, String real) {
+        String name = magnetName(real);
+        String qm = enc(real);
+        StringBuilder sb = new StringBuilder();
+        sb.append(clean(name.isEmpty() ? "离线中" : name)).append('$')
+          .append(PULL).append(FLAG_115).append('@')
+          .append(qm).append('@')          // target 空 → 点集时取第一个文件
+          .append('@');                    // pickcode 留空 → 点集时现查
+        return vodJson(s, name.isEmpty() ? "115离线中" : name,
+                String.format(LINE_115_FMT, 1), sb.toString(), picOf(s));
     }
 
     /**
      * ed2k 详情页铺线：一条链接一个文件，铺单集 115 线。
      *
-     * 跟磁力一样：详情页只查不提交（零配额），查不到就 return null 交回 fish 原生。
-     * 集 id 沿用 __pull__115@quote(链接)@quote(文件名)@空pickcode，
-     * 点集时 player115 走 offlineEd2k 提交+定位。
+     * 盒子没有 ed2k 内核，所以详情页就提交离线（不能再等「已在盘」）。
+     * 提交后短等 8s 查落盘，查到带 pickcode 铺线，查不到铺占位线点集时再轮询。
      */
-    private static String ed2kDetail(String s) {
-        String[] meta = P115.ed2kMeta(s);
-        if (meta == null) return null;
-        String fname = meta[0];
-        if (fname == null || fname.isEmpty()) return null;
+    private static String ed2kDetail(String s, String real) {
+        String[] meta = P115.ed2kMeta(real);
+        // 格式不标准（带 |sources,...| 后缀等）也不许回落原生，用 hash 前 8 位当占位名
+        String fname;
+        if (meta != null && meta[0] != null && !meta[0].isEmpty()) {
+            fname = meta[0];
+        } else {
+            String h = P115.hashOf(real);
+            fname = "ed2k " + (h != null && h.length() > 8 ? h.substring(0, 8) : "");
+        }
 
-        // 只读查盘：已离线就直接铺线，未离线交回 fish 原生（不在这里提交）
-        if (!P115.ed2kOnDisk(meta[2])) return null;
+        // 提交离线（幂等，已存在返回 10008 不影响），短等落盘
+        String pc = P115.offlineEd2k(real, 8000);
 
-        String qm = enc(s);
+        String qm = enc(real);
         StringBuilder sb = new StringBuilder();
         sb.append(clean(epName(fname))).append('$')
           .append(PULL).append(FLAG_115).append('@')
           .append(qm).append('@').append(enc(fname))
-          .append('@');   // pickcode 留空, 点集时 offlineEd2k 现查
+          .append('@').append(enc(pc == null ? "" : pc));
         String lineName = String.format(LINE_115_FMT, 1);
         return vodJson(s, clean(fname), lineName, sb.toString(), picOf(s));
     }
@@ -113,18 +152,29 @@ public final class FishPushPatch {
             String target = p.length > 2 ? dec(p[2]) : "";
             if (magnet.isEmpty()) return null;
 
+            // 兼容老格式：集 id 里可能还带着套壳前缀
+            String real = P115.unwrapPush(magnet);
+            if (real == null) real = magnet;
+
             // ed2k: 走独立入口（自带文件名/体积，定位逻辑与磁力不同）
-            if (P115.isEd2k(magnet)) {
-                String[] r = P115.offlineEd2kOne(magnet, 45000);
+            if (P115.isEd2k(real)) {
+                String[] r = P115.offlineEd2kOne(real, 45000);
                 String u = (r != null && r[0] != null && !r[0].isEmpty()) ? r[0] : "";
-                if (u.isEmpty()) return plain(magnet);
+                // 失败绝不回吐裸 ed2k（盒子没内核，落内核即崩），给空链让播放器提示失败
+                if (u.isEmpty()) return playJson("", hdr115());
                 return playJson(u, hdr115());
             }
 
             // pickcode 已编进集 id（第 4 段），直接用；老格式没有才回退查盘
             String pc = p.length > 3 ? dec(p[3]) : "";
-            if (pc.isEmpty()) pc = P115.pickcodeOf(magnet, target);
-            if (pc == null || pc.isEmpty()) return plain(magnet);
+            if (pc.isEmpty()) pc = P115.pickcodeOf(real, target);
+            if (pc == null || pc.isEmpty()) {
+                // 占位线点集：pickcode 没有，长轮询离线后现取
+                String[] r = P115.offlineOne(real, target);
+                String u = (r != null && r[0] != null && !r[0].isEmpty()) ? r[0] : "";
+                if (u.isEmpty()) return playJson("", hdr115());
+                return playJson(u, hdr115());
+            }
 
             // 单链播放：原画直链优先，取不到退回转码首档
             String[] r = P115.getDirectUrl(pc);
@@ -133,7 +183,8 @@ public final class FishPushPatch {
                 List<String[]> qs = P115.videoQualities(pc);
                 if (qs != null && !qs.isEmpty() && qs.get(0)[1] != null) url = qs.get(0)[1];
             }
-            if (url.isEmpty()) return plain(magnet);
+            // 失败绝不回吐裸磁力（落内核即崩），给空链让播放器提示失败
+            if (url.isEmpty()) return playJson("", hdr115());
 
             return playJson(url, hdr115());
         } catch (Throwable t) {
@@ -241,11 +292,6 @@ public final class FishPushPatch {
         }
         sb.append("}}");
         return sb.toString();
-    }
-
-    /** 兜底：原磁力透传，交内核 DHT，永不黑屏。 */
-    private static String plain(String url) {
-        return "{\"parse\":0,\"url\":" + q(url == null ? "" : url) + ",\"header\":{}}";
     }
 
     private static String q(String s) {

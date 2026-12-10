@@ -278,10 +278,12 @@ public final class P115 {
 
     // ---------- ed2k ----------
     // ed2k 标准形: ed2k://|file|<文件名>|<字节数>|<32位hash>|/
+    // 尾部不锚定: 兼容 ed2k://|file|a.mkv|123|hash|/|sources,1.2.3.4:80|/ 这类带 sources 的变体,
+    // 否则解析失败会回落 fish 原生 → 落播放器内核 → 盒子崩。
     // 库里存的文件名可能是 percent-encoded, 115 离线响应里是解码后的原文,
     // 故解析时统一 decode 后再用于搜索匹配 (对齐 py _ed2k_meta)。
     private static final Pattern ED2K_RE =
-            Pattern.compile("^ed2k://\\|file\\|([^|]+)\\|(\\d+)\\|([0-9a-fA-F]{32})\\|/?$",
+            Pattern.compile("^ed2k://\\|file\\|([^|]+)\\|(\\d+)\\|([0-9a-fA-F]{32})",
                     Pattern.CASE_INSENSITIVE);
 
     public static boolean isEd2k(String url) {
@@ -313,6 +315,56 @@ public final class P115 {
         if (ih != null) return ih;
         String[] m = ed2kMeta(url);
         return m == null ? null : m[2];
+    }
+
+    // ---------- push 前缀剥离 ----------
+    // 盒子（TVBox 壳）push 裸磁力 / ed2k 会崩（没有 DHT/ed2k 内核，内核一接手就崩）。
+    // 绕过办法：push 时在前面套一个网盘分享链前缀，形如
+    //     https://115.com/s/magnet:?xt=urn:btih:....
+    //     https://115.com/s/ed2k://|file|xxx.mkv|123456|0123456789abcdef0123456789abcdef|/
+    // 壳看到 115.com/s/ 就当成网盘分享链推，不落内核；fish 接到后由本补丁把真链接剥出来走 115 离线。
+
+    /** 从套壳链接里剥出真正的 magnet:/ed2k: 部分。
+     *  - 裸 magnet:/ed2k:// → 原样返回（盒子直接推裸链接也照样走离线，绝不落内核）
+     *  - 115.com/s/magnet:... → 剥出 magnet:... 部分
+     *  - 真网盘分享链（不含磁力/ed2k）→ 返回 null，交 fish 原生转存流程
+     */
+    public static String unwrapPush(String s) {
+        if (s == null) return null;
+        String t = s.trim();
+        String low = t.toLowerCase();
+        // 裸链接：本身就是磁力/ed2k，直接返回（永不落内核）
+        if (low.startsWith("magnet:") || low.startsWith("ed2k://")) return t;
+        String real = extractLink(t);
+        if (real != null) return real;
+        // URL 编码形态：115.com/s/ed2k%3A%2F%2F...
+        try {
+            String dec = java.net.URLDecoder.decode(t, "UTF-8");
+            if (!dec.equals(t)) {
+                String d = dec.trim();
+                String dlow = d.toLowerCase();
+                if (dlow.startsWith("magnet:") || dlow.startsWith("ed2k://")) return d;
+                return extractLink(d);
+            }
+        } catch (Exception ignore) {
+        }
+        return null;
+    }
+
+    /** 在字符串里定位第一个 magnet:/ed2k:// 并截到末尾；本身已是裸链接返回 null。 */
+    private static String extractLink(String t) {
+        if (t == null) return null;
+        String low = t.toLowerCase();
+        if (low.startsWith("magnet:") || low.startsWith("ed2k://")) return null;
+        int mi = low.indexOf("magnet:");
+        int ei = low.indexOf("ed2k://");
+        int i;
+        if (mi >= 0 && ei >= 0) i = Math.min(mi, ei);
+        else if (mi >= 0) i = mi;
+        else if (ei >= 0) i = ei;
+        else return null;
+        String real = t.substring(i).trim();
+        return real.isEmpty() ? null : real;
     }
 
     // ---------- 离线 ----------
@@ -605,6 +657,38 @@ public final class P115 {
         return dedup(searchVideos(ih));
     }
 
+    /** 详情页铺线用：查盘 → 未命中就提交离线 → 短等专属目录列视频。
+     *
+     *  与 listVideosReadOnly 的区别：那个只查不提交，查不到返回空（会让详情页回落原生，
+     *  盒子落到播放器内核就崩）。这里必须提交，保证「磁力永远走 115 离线」。
+     *  waitMs 控制详情页最多等多久拿目录，避免界面卡死。
+     */
+    public static List<String[]> offlineList(String magnet, long waitMs) {
+        List<String[]> empty = new ArrayList<>();
+        if (cookie.isEmpty()) loadCookie();
+        if (cookie.isEmpty()) return empty;
+        String ih = btihOf(magnet);
+        if (ih == null) return empty;
+        String fid = queryFileId(ih);
+        if (fid == null) {
+            submitUrl(magnet);
+            fid = waitFileId(ih, Math.max(0, waitMs));
+        }
+        if (fid == null) return empty;
+        long end = System.currentTimeMillis() + 8000;
+        while (true) {
+            List<String[]> vids = fetchFolderVideosRecursive(fid, "", 0);
+            if (!vids.isEmpty()) {
+                List<String[]> out = filterJunk(vids);
+                naturalSort(out);
+                if (!out.isEmpty()) return out;
+                return vids;
+            }
+            if (System.currentTimeMillis() >= end) return empty;
+            sleep(2000);
+        }
+    }
+
     /** 铺线只读列举已离线目录的视频(不提交不离线, 零配额); 返回 [name, pickcode]。 */
     public static List<String[]> listVideosReadOnly(String magnet) {
         List<String[]> empty = new ArrayList<>();
@@ -820,14 +904,6 @@ public final class P115 {
         String pc = offlineEd2k(url, timeoutMs);
         if (pc == null || pc.isEmpty()) return fail;
         return getDirectUrl(pc);
-    }
-
-    /** ed2k 只读查盘：该 hash 是否已有离线任务且已落盘。零配额零提交。
-     *  详情页用它判定「铺不铺 115 线」，跟磁力的 queryFileId 一个语义。 */
-    public static boolean ed2kOnDisk(String ehash) {
-        if (cookie.isEmpty()) loadCookie();
-        if (cookie.isEmpty()) return false;
-        return taskFinished(queryTask(ehash));
     }
 
     private static List<String[]> filterJunk(List<String[]> vids) {
