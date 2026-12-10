@@ -58,7 +58,9 @@ def find_host_method(smali_dir):
     push = os.path.join(smali_dir, TARGET_CLASS)
     if not os.path.isfile(push):
         return None
-    pat = re.compile(r"\.method\s+\S+\s+(\$host\$[0-9a-f]+)\(Ljava/util/List;\)Ljava/lang/String;")
+    # 修饰符可能不止一个（新版本是 `private synthetic $host$xxx`），
+    # 故用 [^\n]*? 非贪婪吃掉所有修饰符，不能只写 \S+（那只能吃一个）。
+    pat = re.compile(r"\.method\s+[^\n]*?(\$host\$[0-9a-f]+)\(Ljava/util/List;\)Ljava/lang/String;")
     hits = []
     for ln in open(push, encoding="utf-8"):
         m = pat.search(ln)
