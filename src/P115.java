@@ -332,12 +332,34 @@ public final class P115 {
     public static String unwrapPush(String s) {
         if (s == null) return null;
         String t = s.trim();
+
+        // 0) 先解 fish/javranking 的 base64 壳：c() 认 push@<base64>，javranking 认 b64:<base64>
+        //    补丁在 c() 之前拿到原始 id，必须自己解，否则 b64/push@ 形态剥不出 magnet/ed2k → 回落原生。
+        String low0 = t.toLowerCase();
+        if (low0.startsWith("push@") || low0.startsWith("b64:")) {
+            String payload = t.substring(t.indexOf('@') >= 0 && low0.startsWith("push@") ? 5 : 4);
+            try {
+                // urlsafe base64（javranking _b64u_enc）与标准 base64（fish c()）都试
+                String pad = payload + "==".substring(0, (4 - payload.length() % 4) % 4);
+                byte[] raw;
+                try {
+                    raw = java.util.Base64.getUrlDecoder().decode(pad);
+                } catch (Exception e1) {
+                    raw = java.util.Base64.getDecoder().decode(pad);
+                }
+                String dec = new String(raw, "UTF-8").trim();
+                String dlow = dec.toLowerCase();
+                if (dlow.startsWith("magnet:") || dlow.startsWith("ed2k://")) return dec;
+                String r = extractLink(dec);
+                if (r != null) return r;
+            } catch (Exception ignore) {
+            }
+        }
+
         String low = t.toLowerCase();
-        // 裸链接：本身就是磁力/ed2k，直接返回（永不落内核）
         if (low.startsWith("magnet:") || low.startsWith("ed2k://")) return t;
         String real = extractLink(t);
         if (real != null) return real;
-        // URL 编码形态：115.com/s/ed2k%3A%2F%2F...
         try {
             String dec = java.net.URLDecoder.decode(t, "UTF-8");
             if (!dec.equals(t)) {
