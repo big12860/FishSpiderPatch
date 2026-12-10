@@ -37,7 +37,11 @@ public final class FishPushPatch {
             String id = ids.get(0);
             if (id == null) return null;
             String s = id.trim();
-            if (!s.toLowerCase().startsWith("magnet:")) return null;
+            boolean isEd2k = P115.isEd2k(s);
+            if (!isEd2k && !s.toLowerCase().startsWith("magnet:")) return null;
+
+            // ed2k: 一条链接只有一个文件, 天然单集, 不铺多集(对齐 py _v115_ls 直接 return [])
+            if (isEd2k) return ed2kDetail(s);
 
             // 只读查询，零配额零提交。盘上没有就交回 fish 走原生离线。
             List<String[]> vids = P115.listVideosReadOnly(s);
@@ -70,6 +74,32 @@ public final class FishPushPatch {
     }
 
     /**
+     * ed2k 详情页铺线：一条链接一个文件，铺单集 115 线。
+     *
+     * 跟磁力一样：详情页只查不提交（零配额），查不到就 return null 交回 fish 原生。
+     * 集 id 沿用 __pull__115@quote(链接)@quote(文件名)@空pickcode，
+     * 点集时 player115 走 offlineEd2k 提交+定位。
+     */
+    private static String ed2kDetail(String s) {
+        String[] meta = P115.ed2kMeta(s);
+        if (meta == null) return null;
+        String fname = meta[0];
+        if (fname == null || fname.isEmpty()) return null;
+
+        // 只读查盘：已离线就直接铺线，未离线交回 fish 原生（不在这里提交）
+        if (!P115.ed2kOnDisk(meta[2])) return null;
+
+        String qm = enc(s);
+        StringBuilder sb = new StringBuilder();
+        sb.append(clean(epName(fname))).append('$')
+          .append(PULL).append(FLAG_115).append('@')
+          .append(qm).append('@').append(enc(fname))
+          .append('@');   // pickcode 留空, 点集时 offlineEd2k 现查
+        String lineName = String.format(LINE_115_FMT, 1);
+        return vodJson(s, clean(fname), lineName, sb.toString(), picOf(s));
+    }
+
+    /**
      * 点集：115 取直链单链播放（保持 fish 原有单链行为，不铺画质菜单）。
      */
     public static String player115(String id) {
@@ -82,6 +112,14 @@ public final class FishPushPatch {
             String magnet = p.length > 1 ? dec(p[1]) : "";
             String target = p.length > 2 ? dec(p[2]) : "";
             if (magnet.isEmpty()) return null;
+
+            // ed2k: 走独立入口（自带文件名/体积，定位逻辑与磁力不同）
+            if (P115.isEd2k(magnet)) {
+                String[] r = P115.offlineEd2kOne(magnet, 45000);
+                String u = (r != null && r[0] != null && !r[0].isEmpty()) ? r[0] : "";
+                if (u.isEmpty()) return plain(magnet);
+                return playJson(u, hdr115());
+            }
 
             // pickcode 已编进集 id（第 4 段），直接用；老格式没有才回退查盘
             String pc = p.length > 3 ? dec(p[3]) : "";

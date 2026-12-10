@@ -276,6 +276,45 @@ public final class P115 {
         return m.find() ? m.group(1).toLowerCase() : null;
     }
 
+    // ---------- ed2k ----------
+    // ed2k 标准形: ed2k://|file|<文件名>|<字节数>|<32位hash>|/
+    // 库里存的文件名可能是 percent-encoded, 115 离线响应里是解码后的原文,
+    // 故解析时统一 decode 后再用于搜索匹配 (对齐 py _ed2k_meta)。
+    private static final Pattern ED2K_RE =
+            Pattern.compile("^ed2k://\\|file\\|([^|]+)\\|(\\d+)\\|([0-9a-fA-F]{32})\\|/?$",
+                    Pattern.CASE_INSENSITIVE);
+
+    public static boolean isEd2k(String url) {
+        return url != null && url.trim().toLowerCase().startsWith("ed2k://");
+    }
+
+    /** ed2k -> [文件名, 字节数(字符串), 小写hash]; 非 ed2k / 格式不标准返回 null。 */
+    public static String[] ed2kMeta(String url) {
+        if (url == null) return null;
+        Matcher m = ED2K_RE.matcher(url.trim());
+        if (!m.find()) return null;
+        String raw = m.group(1);
+        String name;
+        try {
+            name = java.net.URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception e) {
+            name = raw;
+        }
+        // py: unquote 没变化 且 无 % 但含 + 时, 把 + 当空格
+        if (name.equals(raw) && raw.indexOf('%') < 0 && raw.indexOf('+') >= 0) {
+            name = raw.replace('+', ' ');
+        }
+        return new String[]{name, m.group(2), m.group(3).toLowerCase()};
+    }
+
+    /** 磁力/ed2k 统一取 hash(小写); 抽不到返回 null。 */
+    public static String hashOf(String url) {
+        String ih = btihOf(url);
+        if (ih != null) return ih;
+        String[] m = ed2kMeta(url);
+        return m == null ? null : m[2];
+    }
+
     // ---------- 离线 ----------
     public static String queryFileIdPublic(String infoHash) { return queryFileId(infoHash); }
 
@@ -307,11 +346,12 @@ public final class P115 {
         return null;
     }
 
-    private static JSONObject submitMagnet(String magnet) {
+    /** 提交离线(磁力 / ed2k 同一条 add_task_url 通道, py 已实测 ed2k state:true)。 */
+    private static JSONObject submitUrl(String url) {
         try {
             JSONObject p = new JSONObject();
             p.put("ac", "add_task_url");
-            p.put("url", magnet);
+            p.put("url", url);
             p.put("savepath_id", "0");
             p.put("app", "android");
             p.put("app_ver", APP_VER);
@@ -551,7 +591,7 @@ public final class P115 {
             if (!vids.isEmpty()) return filterJunk(vids);
         }
         // 2) 新磁力：提交并轮询专属目录
-        submitMagnet(magnet);
+        submitUrl(magnet);
         fid = waitFileId(ih, 60000);
         if (fid != null) {
             long end = System.currentTimeMillis() + 15000;
@@ -627,6 +667,167 @@ public final class P115 {
         }
         if (pc == null) pc = all.get(0)[1]; // 没命中取第一个(单文件磁力保底)
         return getDirectUrl(pc);
+    }
+
+    // ---------- ed2k 离线（对齐 py offline_ed2k / _find_ed2k_pickcode） ----------
+
+    /** 按 ed2k/磁力 hash 查离线任务(只读, 零配额)。返回任务 JSONObject 或 null。
+     *  py 实测: hash 不存在返回 {'state':False,'errcode':10021}；命中返回该任务自己的
+     *  info_hash/name/size/file_id/percentDone —— 严格按 hash 过滤, 不会串到别的任务。 */
+    private static JSONObject queryTask(String ehash) {
+        if (ehash == null || ehash.isEmpty()) return null;
+        try {
+            JSONObject p = new JSONObject();
+            p.put("ac", "get_user_task");
+            p.put("info_hash", ehash);
+            p.put("app", "android");
+            p.put("app_ver", APP_VER);
+            JSONObject d = apiPostRsa(OFFLINE_API, p, 10000);
+            if (d == null || !d.optBoolean("state", false)) return null;
+            return d;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 离线任务是否已落盘: display_status=finished 或 status=1 且 percentDone>=100。 */
+    private static boolean taskFinished(JSONObject task) {
+        if (task == null) return false;
+        if ("finished".equalsIgnoreCase(task.optString("display_status", ""))) return true;
+        try {
+            return task.optInt("status", 0) == 1 && task.optInt("percentDone", 0) >= 100;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 在网盘里按 (文件名, 字节数) 定位 ed2k 落盘文件, 返回 pickcode 或 null。
+     *
+     *  为什么不用目录接口: 离线落盘的目录 cid 走 files?cid= 在本网络被 405 拦(实测),
+     *  而 files/search 正常。ed2k 一条链接只有一个文件, 文件名+体积双条件足够唯一,
+     *  体积优先比对, 可挡住同名不同版本; 拿不到体积才退回文件名精确匹配。
+     */
+    private static String findEd2kPickcode(String fname, long fsize, long timeoutMs) {
+        if (fname == null || fname.isEmpty()) return null;
+        String base = fname.substring(fname.lastIndexOf('/') + 1).trim();
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        while (true) {
+            List<String[]> cands = searchByName(base);
+            if (!cands.isEmpty()) {
+                // 1) 体积精确命中(最可靠: 同名不同码率/不同版本体积必不同)
+                if (fsize > 0) {
+                    for (String[] c : cands) {
+                        if (Long.parseLong(c[2]) == fsize) return c[1];
+                    }
+                }
+                // 2) 文件名精确命中(含路径的只比末段)
+                String low = base.toLowerCase();
+                for (String[] c : cands) {
+                    String nm = c[0];
+                    String tail = nm.substring(nm.lastIndexOf('/') + 1).toLowerCase();
+                    if (tail.equals(low)) return c[1];
+                }
+                // 3) 体积未知时: 仅一个候选才敢用, 多个候选宁可等下一轮
+                if (fsize <= 0 && cands.size() == 1) return cands.get(0)[1];
+            }
+            if (System.currentTimeMillis() >= deadline) return null;
+            sleep(3000);
+        }
+    }
+
+    /** files/search 按名搜视频, 返回 [文件名, pickcode, 体积字符串]。 */
+    private static List<String[]> searchByName(String kw) {
+        List<String[]> out = new ArrayList<>();
+        if (kw == null || kw.isEmpty()) return out;
+        try {
+            String url = SEARCH_API + "?search_value=" + URLEncoder.encode(kw, "UTF-8")
+                       + "&limit=100&offset=0";
+            String resp = http("GET", url, null, null);
+            if (resp == null) return out;
+            JSONObject js = new JSONObject(resp);
+            Object d = js.opt("data");
+            JSONArray arr;
+            if (d instanceof JSONArray) arr = (JSONArray) d;
+            else if (d instanceof JSONObject) arr = ((JSONObject) d).optJSONArray("list");
+            else arr = js.optJSONArray("list");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject it = arr.optJSONObject(i);
+                if (it == null) continue;
+                String pc = it.optString("pc", it.optString("pickcode", ""));
+                if (pc.isEmpty()) continue;
+                String nm = it.optString("n", it.optString("name", ""));
+                if (!isVideo(nm)) continue;
+                String sz = it.optString("s", it.optString("size", "0"));
+                out.add(new String[]{nm, pc, sz.isEmpty() ? "0" : sz});
+            }
+        } catch (Exception ignore) {
+        }
+        return out;
+    }
+
+    /** 提交 ed2k 离线并返回视频 pickcode; 未完成/失败返回 null(调用方兜底裸 ed2k)。
+     *
+     *  115 的 add_task_url 对 ed2k 与磁力走同一条通道, py 实测 state:true 正常建任务;
+     *  已存在的任务返回 errcode 10008(重复链接)但任务仍在, 直接进查询分支即可。
+     */
+    public static String offlineEd2k(String url, long timeoutMs) {
+        if (cookie.isEmpty()) loadCookie();
+        if (cookie.isEmpty()) return null;
+        if (!isEd2k(url)) return null;
+        String[] meta = ed2kMeta(url);
+        if (meta == null) return null;
+        String fname = meta[0];
+        long fsize = 0;
+        try { fsize = Long.parseLong(meta[1]); } catch (Exception ignore) {}
+        String ehash = meta[2];
+        String want = fname.substring(fname.lastIndexOf('/') + 1);
+        if (want.isEmpty()) return null;
+        long tEnd = System.currentTimeMillis() + timeoutMs;
+
+        // 1) 旧任务优先: 已离线好 -> 直接定位文件, 不提交、不耗配额
+        JSONObject task = queryTask(ehash);
+        if (taskFinished(task)) {
+            String pc = findEd2kPickcode(want, fsize,
+                    Math.max(1000, Math.min(12000, tEnd - System.currentTimeMillis())));
+            if (pc != null && !pc.isEmpty()) return pc;
+        }
+
+        // 2) 未离线: 提交(幂等, 重复链接返回 10008 不影响)
+        JSONObject js = submitUrl(url);
+        if (js != null) {
+            int code = js.optInt("errcode", 0);
+            // 10008=重复链接, 0/未给=正常受理; 其它错误码(空间不足/链接失效)直接放弃
+            if (code != 0 && code != 10008) return null;
+        }
+
+        // 3) 轮询任务直到落盘, 再按 (文件名, 体积) 定位
+        while (System.currentTimeMillis() < tEnd) {
+            JSONObject t = queryTask(ehash);
+            if (taskFinished(t)) {
+                String pc = findEd2kPickcode(want, fsize,
+                        Math.max(1000, Math.min(10000, tEnd - System.currentTimeMillis())));
+                if (pc != null && !pc.isEmpty()) return pc;
+            }
+            sleep(3000);
+        }
+        return null;
+    }
+
+    /** ed2k 点集: 离线并取直链, 返回 [url, UA]; 失败 url 空。 */
+    public static String[] offlineEd2kOne(String url, long timeoutMs) {
+        String[] fail = {"", UA};
+        String pc = offlineEd2k(url, timeoutMs);
+        if (pc == null || pc.isEmpty()) return fail;
+        return getDirectUrl(pc);
+    }
+
+    /** ed2k 只读查盘：该 hash 是否已有离线任务且已落盘。零配额零提交。
+     *  详情页用它判定「铺不铺 115 线」，跟磁力的 queryFileId 一个语义。 */
+    public static boolean ed2kOnDisk(String ehash) {
+        if (cookie.isEmpty()) loadCookie();
+        if (cookie.isEmpty()) return false;
+        return taskFinished(queryTask(ehash));
     }
 
     private static List<String[]> filterJunk(List<String[]> vids) {
